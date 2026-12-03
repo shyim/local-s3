@@ -1,6 +1,7 @@
 package s3
 
 import (
+	"encoding/base64"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -51,6 +52,30 @@ func (h *Handler) handleListObjects(w http.ResponseWriter, r *http.Request, buck
 		maxKeys = mk
 	}
 
+	var (
+		marker            string
+		startAfter        string
+		continuationToken string
+		cursor            string
+	)
+	if v2 {
+		startAfter = q.Get("start-after")
+		continuationToken = q.Get("continuation-token")
+		if continuationToken != "" {
+			decoded, ok := decodeContinuationToken(continuationToken)
+			if !ok {
+				writeError(w, r, http.StatusBadRequest, "InvalidArgument", "The continuation token provided is incorrect")
+				return
+			}
+			cursor = decoded
+		} else {
+			cursor = startAfter
+		}
+	} else {
+		marker = q.Get("marker")
+		cursor = marker
+	}
+
 	var result *storage.ListResult
 	if maxKeys == 0 {
 		if _, err := h.store.HeadBucket(bucket); err != nil {
@@ -61,9 +86,10 @@ func (h *Handler) handleListObjects(w http.ResponseWriter, r *http.Request, buck
 	} else {
 		var err error
 		result, err = h.store.ListObjects(bucket, storage.ListOptions{
-			Prefix:    prefix,
-			Delimiter: delimiter,
-			MaxKeys:   maxKeys,
+			Prefix:     prefix,
+			Delimiter:  delimiter,
+			StartAfter: cursor,
+			MaxKeys:    maxKeys,
 		})
 		if err != nil {
 			writeStorageError(w, r, err)
@@ -105,9 +131,31 @@ func (h *Handler) handleListObjects(w http.ResponseWriter, r *http.Request, buck
 	if v2 {
 		kc := len(contents) + len(cps)
 		resp.KeyCount = &kc
+		resp.StartAfter = startAfter
+		resp.ContinuationToken = continuationToken
+		if result.IsTruncated && result.LastKey != "" {
+			resp.NextContinuationToken = encodeContinuationToken(result.LastKey)
+		}
+	} else {
+		resp.Marker = &marker
+		if result.IsTruncated && result.LastKey != "" {
+			resp.NextMarker = result.LastKey
+		}
 	}
 
 	writeXMLResponse(w, http.StatusOK, resp)
+}
+
+func encodeContinuationToken(lastKey string) string {
+	return base64.RawURLEncoding.EncodeToString([]byte(lastKey))
+}
+
+func decodeContinuationToken(token string) (string, bool) {
+	b, err := base64.RawURLEncoding.DecodeString(token)
+	if err != nil || len(b) == 0 {
+		return "", false
+	}
+	return string(b), true
 }
 
 func (h *Handler) handleHeadBucket(w http.ResponseWriter, r *http.Request, bucket string) {

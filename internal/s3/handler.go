@@ -57,7 +57,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) serveBucket(w http.ResponseWriter, r *http.Request, account *auth.Account, bucket string) {
 	switch r.Method {
 	case http.MethodGet:
-		h.handleListObjects(w, r, bucket, r.URL.Query().Has("list-type"))
+		if r.URL.Query().Has("list-type") {
+			if r.URL.Query().Get("list-type") != "2" {
+				writeError(w, r, http.StatusBadRequest, "InvalidArgument", "Invalid list-type")
+				return
+			}
+			h.handleListObjects(w, r, bucket, true)
+		} else {
+			h.handleListObjects(w, r, bucket, false)
+		}
 	case http.MethodHead:
 		h.handleHeadBucket(w, r, bucket)
 	case http.MethodPut:

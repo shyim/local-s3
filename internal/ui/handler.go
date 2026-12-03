@@ -4,10 +4,8 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
-	"strconv"
 	"strings"
 
 	"github.com/a-h/templ"
@@ -92,15 +90,9 @@ func (h *uiHandler) handleDownload(w http.ResponseWriter, r *http.Request) {
 	defer func() { _ = reader.Close() }()
 
 	w.Header().Set("Content-Type", info.ContentType)
-	w.Header().Set("Content-Length", strconv.FormatInt(info.Size, 10))
 	w.Header().Set("ETag", fmt.Sprintf("\"%s\"", info.ETag))
-	w.Header().Set("Last-Modified", info.LastModified.UTC().Format(http.TimeFormat))
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.WriteHeader(http.StatusOK)
-
-	if _, err := io.Copy(w, reader); err != nil {
-		slog.Error("failed to stream UI object download", "bucket", bucket, "key", key, "error", err)
-	}
+	http.ServeContent(w, r, "", info.LastModified, reader)
 }
 
 func (h *uiHandler) handleUpload(w http.ResponseWriter, r *http.Request) {

@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
@@ -887,4 +888,162 @@ func TestSpecialCharObjectKeySigV4(t *testing.T) {
 	presignedBody, err := io.ReadAll(resp.Body)
 	require.NoError(t, err)
 	assert.Equal(t, content, presignedBody)
+}
+
+func TestListObjectsPaginationSDK(t *testing.T) {
+	client := setupTestServer(t)
+	ctx := t.Context()
+
+	_, err := client.CreateBucket(ctx, &s3.CreateBucketInput{
+		Bucket: aws.String("test-bucket"),
+	})
+	require.NoError(t, err)
+
+	keys := []string{
+		"a.txt",
+		"docs/1.txt",
+		"docs/2.txt",
+		"images/1.png",
+		"m.txt",
+		"z.txt",
+	}
+	for _, k := range keys {
+		_, err := client.PutObject(ctx, &s3.PutObjectInput{
+			Bucket: aws.String("test-bucket"),
+			Key:    aws.String(k),
+			Body:   bytes.NewReader([]byte(k)),
+		})
+		require.NoError(t, err)
+	}
+
+	t.Run("ListObjectsV2Paginator flat with StartAfter", func(t *testing.T) {
+		paginator := s3.NewListObjectsV2Paginator(client, &s3.ListObjectsV2Input{
+			Bucket:     aws.String("test-bucket"),
+			StartAfter: aws.String("a.txt"),
+			MaxKeys:    aws.Int32(2),
+		})
+		var got []string
+		pages := 0
+		for paginator.HasMorePages() {
+			pages++
+			page, err := paginator.NextPage(ctx)
+			require.NoError(t, err)
+			for _, obj := range page.Contents {
+				got = append(got, aws.ToString(obj.Key))
+			}
+		}
+		assert.Equal(t, 3, pages)
+		assert.Equal(t, keys[1:], got)
+	})
+
+	t.Run("ListObjectsV2Paginator with Delimiter", func(t *testing.T) {
+		paginator := s3.NewListObjectsV2Paginator(client, &s3.ListObjectsV2Input{
+			Bucket:    aws.String("test-bucket"),
+			Delimiter: aws.String("/"),
+			MaxKeys:   aws.Int32(2),
+		})
+		var gotKeys, gotPrefixes []string
+		for paginator.HasMorePages() {
+			page, err := paginator.NextPage(ctx)
+			require.NoError(t, err)
+			for _, obj := range page.Contents {
+				gotKeys = append(gotKeys, aws.ToString(obj.Key))
+			}
+			for _, cp := range page.CommonPrefixes {
+				gotPrefixes = append(gotPrefixes, aws.ToString(cp.Prefix))
+			}
+		}
+		assert.Equal(t, []string{"a.txt", "m.txt", "z.txt"}, gotKeys)
+		assert.Equal(t, []string{"docs/", "images/"}, gotPrefixes)
+	})
+
+	t.Run("ListObjects v1 pagination with Marker and NextMarker", func(t *testing.T) {
+		var gotKeys, gotPrefixes []string
+		var marker *string
+		for {
+			page, err := client.ListObjects(ctx, &s3.ListObjectsInput{
+				Bucket:    aws.String("test-bucket"),
+				Delimiter: aws.String("/"),
+				MaxKeys:   aws.Int32(2),
+				Marker:    marker,
+			})
+			require.NoError(t, err)
+			for _, obj := range page.Contents {
+				gotKeys = append(gotKeys, aws.ToString(obj.Key))
+			}
+			for _, cp := range page.CommonPrefixes {
+				gotPrefixes = append(gotPrefixes, aws.ToString(cp.Prefix))
+			}
+			if !aws.ToBool(page.IsTruncated) {
+				break
+			}
+			require.NotNil(t, page.NextMarker)
+			marker = page.NextMarker
+		}
+		assert.Equal(t, []string{"a.txt", "m.txt", "z.txt"}, gotKeys)
+		assert.Equal(t, []string{"docs/", "images/"}, gotPrefixes)
+	})
+}
+
+func TestGetObjectRangeAndConditionalsSDK(t *testing.T) {
+	client := setupTestServer(t)
+	ctx := t.Context()
+
+	_, err := client.CreateBucket(ctx, &s3.CreateBucketInput{
+		Bucket: aws.String("test-bucket"),
+	})
+	require.NoError(t, err)
+
+	putOut, err := client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket: aws.String("test-bucket"),
+		Key:    aws.String("sample.txt"),
+		Body:   bytes.NewReader([]byte("0123456789abcdef")),
+	})
+	require.NoError(t, err)
+
+	// Partial range GET
+	rangeOut, err := client.GetObject(ctx, &s3.GetObjectInput{
+		Bucket: aws.String("test-bucket"),
+		Key:    aws.String("sample.txt"),
+		Range:  aws.String("bytes=4-9"),
+	})
+	require.NoError(t, err)
+	defer func() { _ = rangeOut.Body.Close() }()
+	rangeBody, err := io.ReadAll(rangeOut.Body)
+	require.NoError(t, err)
+	assert.Equal(t, "456789", string(rangeBody))
+	assert.Equal(t, "bytes 4-9/16", aws.ToString(rangeOut.ContentRange))
+	assert.Equal(t, int64(6), aws.ToInt64(rangeOut.ContentLength))
+
+	// Unsatisfiable range returns InvalidRange
+	_, err = client.GetObject(ctx, &s3.GetObjectInput{
+		Bucket: aws.String("test-bucket"),
+		Key:    aws.String("sample.txt"),
+		Range:  aws.String("bytes=100-200"),
+	})
+	assertAPIErrorCode(t, err, "InvalidRange")
+
+	// IfMatch mismatch returns PreconditionFailed
+	_, err = client.GetObject(ctx, &s3.GetObjectInput{
+		Bucket:  aws.String("test-bucket"),
+		Key:     aws.String("sample.txt"),
+		IfMatch: aws.String(`"wrong-etag"`),
+	})
+	assertAPIErrorCode(t, err, "PreconditionFailed")
+
+	// IfNoneMatch matching returns 304 Not Modified error in SDK
+	_, err = client.GetObject(ctx, &s3.GetObjectInput{
+		Bucket:      aws.String("test-bucket"),
+		Key:         aws.String("sample.txt"),
+		IfNoneMatch: putOut.ETag,
+	})
+	assert.Error(t, err)
+
+	// IfModifiedSince in the future returns 304
+	_, err = client.GetObject(ctx, &s3.GetObjectInput{
+		Bucket:          aws.String("test-bucket"),
+		Key:             aws.String("sample.txt"),
+		IfModifiedSince: aws.Time(time.Now().UTC().Add(time.Hour)),
+	})
+	assert.Error(t, err)
 }

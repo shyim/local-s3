@@ -39,6 +39,8 @@ type BucketInfo struct {
 type ListOptions struct {
 	Prefix    string
 	Delimiter string
+	// StartAfter skips objects and common prefixes lexicographically <= StartAfter.
+	StartAfter string
 	// MaxKeys limits the combined number of returned objects and common prefixes.
 	// A value <= 0 means unlimited.
 	MaxKeys int
@@ -51,6 +53,9 @@ type ListResult struct {
 	Objects        []ObjectInfo
 	CommonPrefixes []string
 	IsTruncated    bool
+	// LastKey is the lexicographically greatest returned object key or common prefix
+	// when IsTruncated is true.
+	LastKey string
 }
 
 // Store defines the bucket and object storage contract implemented by Storage.
@@ -60,7 +65,7 @@ type Store interface {
 	EnsureBucket(bucket string) error
 	DeleteBucket(bucket string) error
 	ListObjects(bucket string, opts ListOptions) (*ListResult, error)
-	GetObject(bucket, key string) (io.ReadCloser, *ObjectInfo, error)
+	GetObject(bucket, key string) (io.ReadSeekCloser, *ObjectInfo, error)
 	HeadObject(bucket, key string) (*ObjectInfo, error)
 	PutObject(bucket, key string, body io.Reader) (*ObjectInfo, error)
 	DeleteObject(bucket, key string) error
@@ -233,12 +238,16 @@ func (s *Storage) ListObjects(bucket string, opts ListOptions) (*ListResult, err
 			if opts.Prefix != "" && !strings.HasPrefix(dirPrefix, opts.Prefix) && !strings.HasPrefix(opts.Prefix, dirPrefix) {
 				return fs.SkipDir
 			}
-			// If every key inside this directory maps to an already-recorded common prefix, skip it.
+			// Skip subtrees strictly before opts.StartAfter when StartAfter cannot lie inside dirPrefix.
+			if opts.StartAfter != "" && dirPrefix < opts.StartAfter && !strings.HasPrefix(opts.StartAfter, dirPrefix) {
+				return fs.SkipDir
+			}
+			// If every key inside this directory maps to an already-recorded or skipped common prefix, skip it.
 			if opts.Delimiter != "" && strings.HasPrefix(dirPrefix, opts.Prefix) {
 				afterPrefix := dirPrefix[len(opts.Prefix):]
 				if idx := strings.Index(afterPrefix, opts.Delimiter); idx >= 0 {
 					cp := opts.Prefix + afterPrefix[:idx+len(opts.Delimiter)]
-					if prefixSet[cp] {
+					if prefixSet[cp] || (opts.StartAfter != "" && cp <= opts.StartAfter) {
 						return fs.SkipDir
 					}
 				}
@@ -275,12 +284,19 @@ func (s *Storage) ListObjects(bucket string, opts ListOptions) (*ListResult, err
 			afterPrefix := p[len(opts.Prefix):]
 			if idx := strings.Index(afterPrefix, opts.Delimiter); idx >= 0 {
 				cp := opts.Prefix + afterPrefix[:idx+len(opts.Delimiter)]
+				if opts.StartAfter != "" && cp <= opts.StartAfter {
+					return nil
+				}
 				if !prefixSet[cp] {
 					prefixSet[cp] = true
 					commonPrefixes = append(commonPrefixes, cp)
 				}
 				return nil
 			}
+		}
+
+		if opts.StartAfter != "" && p <= opts.StartAfter {
+			return nil
 		}
 
 		objects = append(objects, ObjectInfo{
@@ -303,18 +319,23 @@ func (s *Storage) ListObjects(bucket string, opts ListOptions) (*ListResult, err
 	// Apply MaxKeys across the combined lexicographically ordered objects and common prefixes
 	// before computing ETags so truncated objects are never hashed.
 	var isTruncated bool
+	var lastKey string
 	if opts.MaxKeys > 0 && len(objects)+len(commonPrefixes) > opts.MaxKeys {
 		isTruncated = true
 		oi, pi := 0, 0
 		for oi+pi < opts.MaxKeys {
 			switch {
 			case oi >= len(objects):
+				lastKey = commonPrefixes[pi]
 				pi++
 			case pi >= len(commonPrefixes):
+				lastKey = objects[oi].Key
 				oi++
 			case objects[oi].Key <= commonPrefixes[pi]:
+				lastKey = objects[oi].Key
 				oi++
 			default:
+				lastKey = commonPrefixes[pi]
 				pi++
 			}
 		}
@@ -342,11 +363,12 @@ func (s *Storage) ListObjects(bucket string, opts ListOptions) (*ListResult, err
 		Objects:        objects,
 		CommonPrefixes: commonPrefixes,
 		IsTruncated:    isTruncated,
+		LastKey:        lastKey,
 	}, nil
 }
 
-// GetObject opens the object for reading and returns its metadata.
-func (s *Storage) GetObject(bucket, key string) (io.ReadCloser, *ObjectInfo, error) {
+// GetObject opens the object for reading/seeking and returns its metadata.
+func (s *Storage) GetObject(bucket, key string) (io.ReadSeekCloser, *ObjectInfo, error) {
 	if err := ValidateBucket(bucket); err != nil {
 		return nil, nil, err
 	}

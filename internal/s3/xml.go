@@ -54,16 +54,21 @@ type xmlCommonPrefix struct {
 }
 
 type xmlListBucketResult struct {
-	XMLName        xml.Name           `xml:"ListBucketResult"`
-	Xmlns          string             `xml:"xmlns,attr"`
-	Name           string             `xml:"Name"`
-	Prefix         string             `xml:"Prefix"`
-	Delimiter      string             `xml:"Delimiter,omitempty"`
-	MaxKeys        int                `xml:"MaxKeys"`
-	KeyCount       *int               `xml:"KeyCount,omitempty"`
-	IsTruncated    bool               `xml:"IsTruncated"`
-	Contents       []xmlObjectContent `xml:"Contents"`
-	CommonPrefixes []xmlCommonPrefix  `xml:"CommonPrefixes,omitempty"`
+	XMLName               xml.Name           `xml:"ListBucketResult"`
+	Xmlns                 string             `xml:"xmlns,attr"`
+	Name                  string             `xml:"Name"`
+	Prefix                string             `xml:"Prefix"`
+	Delimiter             string             `xml:"Delimiter,omitempty"`
+	Marker                *string            `xml:"Marker,omitempty"`
+	NextMarker            string             `xml:"NextMarker,omitempty"`
+	StartAfter            string             `xml:"StartAfter,omitempty"`
+	ContinuationToken     string             `xml:"ContinuationToken,omitempty"`
+	NextContinuationToken string             `xml:"NextContinuationToken,omitempty"`
+	MaxKeys               int                `xml:"MaxKeys"`
+	KeyCount              *int               `xml:"KeyCount,omitempty"`
+	IsTruncated           bool               `xml:"IsTruncated"`
+	Contents              []xmlObjectContent `xml:"Contents"`
+	CommonPrefixes        []xmlCommonPrefix  `xml:"CommonPrefixes,omitempty"`
 }
 
 type xmlDeletedObject struct {

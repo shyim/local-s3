@@ -37,7 +37,7 @@ func (f failingStore) DeleteBucket(string) error { return f.err }
 func (f failingStore) ListObjects(string, storage.ListOptions) (*storage.ListResult, error) {
 	return nil, f.err
 }
-func (f failingStore) GetObject(string, string) (io.ReadCloser, *storage.ObjectInfo, error) {
+func (f failingStore) GetObject(string, string) (io.ReadSeekCloser, *storage.ObjectInfo, error) {
 	return nil, nil, f.err
 }
 func (f failingStore) HeadObject(string, string) (*storage.ObjectInfo, error) { return nil, f.err }

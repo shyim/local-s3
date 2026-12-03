@@ -344,6 +344,74 @@ func TestListObjectsPrefixDelimiterMaxKeysAndETags(t *testing.T) {
 	}
 }
 
+func TestListObjectsStartAfterPagination(t *testing.T) {
+	store, _ := newTestStorage(t)
+	require.NoError(t, store.EnsureBucket("test-bucket"))
+
+	allKeys := []string{
+		"a.txt",
+		"docs/a/1.txt",
+		"docs/b/2.txt",
+		"docs/readme.txt",
+		"images/photo.jpg",
+		"m.txt",
+		"z.txt",
+	}
+	for _, k := range allKeys {
+		_, err := store.PutObject("test-bucket", k, strings.NewReader(k))
+		require.NoError(t, err)
+	}
+
+	// Paginate with delimiter "/" and MaxKeys=2 across mixed objects and common prefixes.
+	// Expected merged order: ["a.txt", "docs/", "images/", "m.txt", "z.txt"]
+	var gotObjects []string
+	var gotPrefixes []string
+	cursor := ""
+	pages := 0
+	for {
+		pages++
+		require.LessOrEqual(t, pages, 10, "pagination did not terminate")
+		res, err := store.ListObjects("test-bucket", ListOptions{
+			Delimiter:  "/",
+			StartAfter: cursor,
+			MaxKeys:    2,
+		})
+		require.NoError(t, err)
+		for _, o := range res.Objects {
+			gotObjects = append(gotObjects, o.Key)
+		}
+		gotPrefixes = append(gotPrefixes, res.CommonPrefixes...)
+		if !res.IsTruncated {
+			assert.Empty(t, res.LastKey)
+			break
+		}
+		require.NotEmpty(t, res.LastKey)
+		cursor = res.LastKey
+	}
+	assert.Equal(t, 3, pages)
+	assert.Equal(t, []string{"a.txt", "m.txt", "z.txt"}, gotObjects)
+	assert.Equal(t, []string{"docs/", "images/"}, gotPrefixes)
+
+	// Paginate flat (no delimiter) with MaxKeys=2 across nested directories.
+	var flat []string
+	cursor = ""
+	for {
+		res, err := store.ListObjects("test-bucket", ListOptions{
+			StartAfter: cursor,
+			MaxKeys:    2,
+		})
+		require.NoError(t, err)
+		for _, o := range res.Objects {
+			flat = append(flat, o.Key)
+		}
+		if !res.IsTruncated {
+			break
+		}
+		cursor = res.LastKey
+	}
+	assert.Equal(t, allKeys, flat)
+}
+
 func TestETagCacheUpdatesAndExternalInvalidation(t *testing.T) {
 	store, dir := newTestStorage(t)
 	require.NoError(t, store.EnsureBucket("test-bucket"))

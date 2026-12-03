@@ -117,6 +117,15 @@ func TestUIBrowseAndDownload(t *testing.T) {
 	assert.Equal(t, "text/plain", dlResp.Header().Get("Content-Type"))
 	assert.Equal(t, "nosniff", dlResp.Header().Get("X-Content-Type-Options"))
 
+	// Range download via UI endpoint returns 206 Partial Content
+	rangeReq := httptest.NewRequest(http.MethodGet, "/_ui/bucket/my-bucket/object/my%20dir/hello%20%231.txt", nil)
+	rangeReq.Header.Set("Range", "bytes=0-4")
+	rangeResp := httptest.NewRecorder()
+	mux.ServeHTTP(rangeResp, rangeReq)
+	require.Equal(t, http.StatusPartialContent, rangeResp.Code)
+	assert.Equal(t, "hello", rangeResp.Body.String())
+	assert.Equal(t, "bytes 0-4/13", rangeResp.Header().Get("Content-Range"))
+
 	// Missing bucket / invalid bucket / missing object return 404 or 400
 	notFound := httptest.NewRecorder()
 	mux.ServeHTTP(notFound, httptest.NewRequest(http.MethodGet, "/_ui/bucket/missing-bucket", nil))

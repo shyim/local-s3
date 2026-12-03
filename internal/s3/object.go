@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/shyim/local-s3/internal/auth"
 	"github.com/shyim/local-s3/internal/storage"
@@ -28,12 +29,7 @@ func (h *Handler) handleGetObject(w http.ResponseWriter, r *http.Request, bucket
 	}
 	defer func() { _ = reader.Close() }()
 
-	writeObjectHeaders(w, info)
-	w.WriteHeader(http.StatusOK)
-
-	if _, err := io.Copy(w, reader); err != nil {
-		slog.Error("failed to stream object", "bucket", bucket, "key", key, "error", err)
-	}
+	serveObjectRead(w, r, bucket, key, info, reader)
 }
 
 func (h *Handler) handleHeadObject(w http.ResponseWriter, r *http.Request, bucket, key string) {
@@ -43,13 +39,62 @@ func (h *Handler) handleHeadObject(w http.ResponseWriter, r *http.Request, bucke
 		return
 	}
 
-	writeObjectHeaders(w, info)
-	w.WriteHeader(http.StatusOK)
+	serveObjectRead(w, r, bucket, key, info, nil)
 }
 
-func writeObjectHeaders(w http.ResponseWriter, info *storage.ObjectInfo) {
+func serveObjectRead(w http.ResponseWriter, r *http.Request, bucket, key string, info *storage.ObjectInfo, reader io.ReadSeeker) {
+	switch evalPreconditions(r, info) {
+	case http.StatusNotModified:
+		w.Header().Set("ETag", fmt.Sprintf("\"%s\"", info.ETag))
+		w.Header().Set("Last-Modified", info.LastModified.UTC().Format(http.TimeFormat))
+		w.WriteHeader(http.StatusNotModified)
+		return
+	case http.StatusPreconditionFailed:
+		writeError(w, r, http.StatusPreconditionFailed, "PreconditionFailed", "At least one of the pre-conditions you specified did not hold")
+		return
+	}
+
+	if rangeHeader := strings.TrimSpace(r.Header.Get("Range")); rangeHeader != "" && checkIfRange(r, info) {
+		start, length, valid, satisfiable := parseByteRange(rangeHeader, info.Size)
+		if valid && !satisfiable {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", info.Size))
+			writeError(w, r, http.StatusRequestedRangeNotSatisfiable, "InvalidRange", "The requested range is not satisfiable")
+			return
+		}
+		if valid && satisfiable {
+			if reader != nil {
+				if _, err := reader.Seek(start, io.SeekStart); err != nil {
+					slog.Error("failed to seek object", "bucket", bucket, "key", key, "start", start, "error", err)
+					writeError(w, r, http.StatusInternalServerError, "InternalError", err.Error())
+					return
+				}
+			}
+			writeObjectHeaders(w, info, length)
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, start+length-1, info.Size))
+			w.WriteHeader(http.StatusPartialContent)
+			if reader != nil {
+				if _, err := io.CopyN(w, reader, length); err != nil {
+					slog.Error("failed to stream object range", "bucket", bucket, "key", key, "error", err)
+				}
+			}
+			return
+		}
+	}
+
+	writeObjectHeaders(w, info, info.Size)
+	w.WriteHeader(http.StatusOK)
+
+	if reader != nil {
+		if _, err := io.Copy(w, reader); err != nil {
+			slog.Error("failed to stream object", "bucket", bucket, "key", key, "error", err)
+		}
+	}
+}
+
+func writeObjectHeaders(w http.ResponseWriter, info *storage.ObjectInfo, contentLength int64) {
 	w.Header().Set("Content-Type", info.ContentType)
-	w.Header().Set("Content-Length", strconv.FormatInt(info.Size, 10))
+	w.Header().Set("Content-Length", strconv.FormatInt(contentLength, 10))
+	w.Header().Set("Accept-Ranges", "bytes")
 	w.Header().Set("ETag", fmt.Sprintf("\"%s\"", info.ETag))
 	w.Header().Set("Last-Modified", info.LastModified.UTC().Format(http.TimeFormat))
 }
