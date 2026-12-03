@@ -2,5 +2,5 @@ local-s3
 node_modules/
 tailwindcss-*
 data/
-/ui/*_templ.go
-/static/output.css
+/internal/ui/*_templ.go
+/internal/static/output.css

@@ -7,21 +7,20 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/shyim/local-s3/auth"
-	"github.com/shyim/local-s3/storage"
+	"github.com/shyim/local-s3/internal/auth"
+	"github.com/shyim/local-s3/internal/storage"
 )
 
 type Handler struct {
-	store    *storage.Storage
+	store    storage.Store
 	accounts []auth.Account
 }
 
-func NewHandler(store *storage.Storage, accounts []auth.Account) *Handler {
+func NewHandler(store storage.Store, accounts []auth.Account) *Handler {
 	return &Handler{store: store, accounts: accounts}
 }
 
@@ -148,24 +147,8 @@ func (h *Handler) handleListBuckets(w http.ResponseWriter, _ *http.Request, acco
 }
 
 func (h *Handler) handleListObjects(w http.ResponseWriter, r *http.Request, bucket string) {
-	if !h.store.BucketExists(bucket) {
-		writeErrorResponse(w, http.StatusNotFound, "NoSuchBucket", "The specified bucket does not exist")
-		return
-	}
-
-	prefix := r.URL.Query().Get("prefix")
-	delimiter := r.URL.Query().Get("delimiter")
-	maxKeysStr := r.URL.Query().Get("max-keys")
-	maxKeys := 1000
-	if maxKeysStr != "" {
-		if mk, err := strconv.Atoi(maxKeysStr); err == nil {
-			maxKeys = mk
-		}
-	}
-
-	objects, commonPrefixes, isTruncated, err := h.store.ListObjects(bucket, prefix, delimiter, maxKeys)
-	if err != nil {
-		writeErrorResponse(w, http.StatusInternalServerError, "InternalError", err.Error())
+	prefix, delimiter, maxKeys, result, ok := h.listBucketObjects(w, r, bucket)
+	if !ok {
 		return
 	}
 
@@ -193,7 +176,7 @@ func (h *Handler) handleListObjects(w http.ResponseWriter, r *http.Request, buck
 	}
 
 	var contents []xmlContent
-	for _, o := range objects {
+	for _, o := range result.Objects {
 		contents = append(contents, xmlContent{
 			Key:          o.Key,
 			LastModified: o.LastModified.UTC().Format(time.RFC3339),
@@ -205,7 +188,7 @@ func (h *Handler) handleListObjects(w http.ResponseWriter, r *http.Request, buck
 	}
 
 	var cps []xmlCommonPrefix
-	for _, cp := range commonPrefixes {
+	for _, cp := range result.CommonPrefixes {
 		cps = append(cps, xmlCommonPrefix{Prefix: cp})
 	}
 
@@ -215,7 +198,7 @@ func (h *Handler) handleListObjects(w http.ResponseWriter, r *http.Request, buck
 		Prefix:         prefix,
 		Delimiter:      delimiter,
 		MaxKeys:        maxKeys,
-		IsTruncated:    isTruncated,
+		IsTruncated:    result.IsTruncated,
 		Contents:       contents,
 		CommonPrefixes: cps,
 	}
@@ -224,24 +207,8 @@ func (h *Handler) handleListObjects(w http.ResponseWriter, r *http.Request, buck
 }
 
 func (h *Handler) handleListObjectsV2(w http.ResponseWriter, r *http.Request, bucket string) {
-	if !h.store.BucketExists(bucket) {
-		writeErrorResponse(w, http.StatusNotFound, "NoSuchBucket", "The specified bucket does not exist")
-		return
-	}
-
-	prefix := r.URL.Query().Get("prefix")
-	delimiter := r.URL.Query().Get("delimiter")
-	maxKeysStr := r.URL.Query().Get("max-keys")
-	maxKeys := 1000
-	if maxKeysStr != "" {
-		if mk, err := strconv.Atoi(maxKeysStr); err == nil {
-			maxKeys = mk
-		}
-	}
-
-	objects, commonPrefixes, isTruncated, err := h.store.ListObjects(bucket, prefix, delimiter, maxKeys)
-	if err != nil {
-		writeErrorResponse(w, http.StatusInternalServerError, "InternalError", err.Error())
+	prefix, delimiter, maxKeys, result, ok := h.listBucketObjects(w, r, bucket)
+	if !ok {
 		return
 	}
 
@@ -269,7 +236,7 @@ func (h *Handler) handleListObjectsV2(w http.ResponseWriter, r *http.Request, bu
 	}
 
 	var contents []xmlContent
-	for _, o := range objects {
+	for _, o := range result.Objects {
 		contents = append(contents, xmlContent{
 			Key:          o.Key,
 			LastModified: o.LastModified.UTC().Format(time.RFC3339),
@@ -280,7 +247,7 @@ func (h *Handler) handleListObjectsV2(w http.ResponseWriter, r *http.Request, bu
 	}
 
 	var cps []xmlCommonPrefix
-	for _, cp := range commonPrefixes {
+	for _, cp := range result.CommonPrefixes {
 		cps = append(cps, xmlCommonPrefix{Prefix: cp})
 	}
 
@@ -290,8 +257,8 @@ func (h *Handler) handleListObjectsV2(w http.ResponseWriter, r *http.Request, bu
 		Prefix:         prefix,
 		Delimiter:      delimiter,
 		MaxKeys:        maxKeys,
-		KeyCount:       len(contents),
-		IsTruncated:    isTruncated,
+		KeyCount:       len(contents) + len(cps),
+		IsTruncated:    result.IsTruncated,
 		Contents:       contents,
 		CommonPrefixes: cps,
 	}
@@ -299,41 +266,71 @@ func (h *Handler) handleListObjectsV2(w http.ResponseWriter, r *http.Request, bu
 	writeXMLResponse(w, http.StatusOK, resp)
 }
 
-func (h *Handler) handleHeadBucket(w http.ResponseWriter, _ *http.Request, bucket string) {
-	if !h.store.BucketExists(bucket) {
-		w.WriteHeader(http.StatusNotFound)
+func (h *Handler) listBucketObjects(w http.ResponseWriter, r *http.Request, bucket string) (prefix, delimiter string, maxKeys int, result *storage.ListResult, ok bool) {
+	q := r.URL.Query()
+	prefix = q.Get("prefix")
+	delimiter = q.Get("delimiter")
+	maxKeys = 1000
+	if maxKeysStr := q.Get("max-keys"); maxKeysStr != "" {
+		mk, err := strconv.Atoi(maxKeysStr)
+		if err != nil || mk < 0 {
+			writeErrorResponse(w, http.StatusBadRequest, "InvalidArgument", "Argument max-keys must be a non-negative integer")
+			return "", "", 0, nil, false
+		}
+		maxKeys = mk
+	}
+
+	if maxKeys == 0 {
+		if _, err := h.store.HeadBucket(bucket); err != nil {
+			writeStorageError(w, r, err)
+			return "", "", 0, nil, false
+		}
+		return prefix, delimiter, 0, &storage.ListResult{}, true
+	}
+
+	result, err := h.store.ListObjects(bucket, storage.ListOptions{
+		Prefix:    prefix,
+		Delimiter: delimiter,
+		MaxKeys:   maxKeys,
+	})
+	if err != nil {
+		writeStorageError(w, r, err)
+		return "", "", 0, nil, false
+	}
+
+	return prefix, delimiter, maxKeys, result, true
+}
+
+func (h *Handler) handleHeadBucket(w http.ResponseWriter, r *http.Request, bucket string) {
+	if _, err := h.store.HeadBucket(bucket); err != nil {
+		writeStorageError(w, r, err)
 		return
 	}
 	w.Header().Set("X-Amz-Bucket-Region", "us-east-1")
 	w.WriteHeader(http.StatusOK)
 }
 
-func (h *Handler) handleCreateBucket(w http.ResponseWriter, _ *http.Request, account *auth.Account, bucket string) {
+func (h *Handler) handleCreateBucket(w http.ResponseWriter, r *http.Request, account *auth.Account, bucket string) {
 	if account != nil && !account.CanWrite() {
 		writeErrorResponse(w, http.StatusForbidden, "AccessDenied", "Write access denied")
 		return
 	}
 
 	if err := h.store.EnsureBucket(bucket); err != nil {
-		writeErrorResponse(w, http.StatusInternalServerError, "InternalError", err.Error())
+		writeStorageError(w, r, err)
 		return
 	}
 	w.Header().Set("Location", "/"+bucket)
 	w.WriteHeader(http.StatusOK)
 }
 
-func (h *Handler) handleGetObject(w http.ResponseWriter, _ *http.Request, bucket, key string) {
-	if !h.store.BucketExists(bucket) {
-		writeErrorResponse(w, http.StatusNotFound, "NoSuchBucket", "The specified bucket does not exist")
-		return
-	}
-
+func (h *Handler) handleGetObject(w http.ResponseWriter, r *http.Request, bucket, key string) {
 	reader, info, err := h.store.GetObject(bucket, key)
 	if err != nil {
-		writeErrorResponse(w, http.StatusNotFound, "NoSuchKey", "The specified key does not exist")
+		writeStorageError(w, r, err)
 		return
 	}
-	defer reader.Close()
+	defer func() { _ = reader.Close() }()
 
 	w.Header().Set("Content-Type", info.ContentType)
 	w.Header().Set("Content-Length", strconv.FormatInt(info.Size, 10))
@@ -352,11 +349,6 @@ func (h *Handler) handlePutObject(w http.ResponseWriter, r *http.Request, accoun
 		return
 	}
 
-	if !h.store.BucketExists(bucket) {
-		writeErrorResponse(w, http.StatusNotFound, "NoSuchBucket", "The specified bucket does not exist")
-		return
-	}
-
 	// Decode aws-chunked bodies (used by the AWS CLI and SDKs when sending
 	// checksums) and validate any declared checksums before storing.
 	body := newPayloadReader(r)
@@ -367,6 +359,10 @@ func (h *Handler) handlePutObject(w http.ResponseWriter, r *http.Request, accoun
 			writeErrorResponse(w, http.StatusBadRequest, "BadDigest", err.Error())
 		case errors.Is(err, ErrIncompleteBody):
 			writeErrorResponse(w, http.StatusBadRequest, "IncompleteBody", err.Error())
+		case errors.Is(err, storage.ErrInvalidBucket),
+			errors.Is(err, storage.ErrInvalidKey),
+			errors.Is(err, storage.ErrBucketNotFound):
+			writeStorageError(w, r, err)
 		default:
 			log.Printf("Error storing object %s/%s: %v", bucket, key, err)
 			writeErrorResponse(w, http.StatusInternalServerError, "InternalError", err.Error())
@@ -381,14 +377,14 @@ func (h *Handler) handlePutObject(w http.ResponseWriter, r *http.Request, accoun
 	w.WriteHeader(http.StatusOK)
 }
 
-func (h *Handler) handleDeleteObject(w http.ResponseWriter, _ *http.Request, account *auth.Account, bucket, key string) {
+func (h *Handler) handleDeleteObject(w http.ResponseWriter, r *http.Request, account *auth.Account, bucket, key string) {
 	if account != nil && !account.CanWrite() {
 		writeErrorResponse(w, http.StatusForbidden, "AccessDenied", "Write access denied")
 		return
 	}
 
 	if err := h.store.DeleteObject(bucket, key); err != nil {
-		writeErrorResponse(w, http.StatusInternalServerError, "InternalError", err.Error())
+		writeStorageError(w, r, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -400,8 +396,8 @@ func (h *Handler) handleDeleteObjects(w http.ResponseWriter, r *http.Request, ac
 		return
 	}
 
-	if !h.store.BucketExists(bucket) {
-		writeErrorResponse(w, http.StatusNotFound, "NoSuchBucket", "The specified bucket does not exist")
+	if _, err := h.store.HeadBucket(bucket); err != nil {
+		writeStorageError(w, r, err)
 		return
 	}
 
@@ -495,30 +491,24 @@ parse:
 	response.Xmlns = "http://s3.amazonaws.com/doc/2006-03-01/"
 
 	for _, object := range objects {
-		relativePath, err := filepath.Rel(h.store.BucketPath(bucket), h.store.ObjectPath(bucket, object.Key))
-		if err != nil || relativePath == "." || !filepath.IsLocal(relativePath) {
-			response.Errors = append(response.Errors, deleteError{Key: object.Key, Code: "InvalidArgument", Message: "The object key is outside the bucket"})
-			continue
-		}
 		if err := h.store.DeleteObject(bucket, object.Key); err != nil {
-			response.Errors = append(response.Errors, deleteError{Key: object.Key, Code: "InternalError", Message: err.Error()})
+			code, msg := "InternalError", err.Error()
+			if errors.Is(err, storage.ErrInvalidKey) {
+				code, msg = "InvalidArgument", "The object key is not valid"
+			}
+			response.Errors = append(response.Errors, deleteError{Key: object.Key, Code: code, Message: msg})
 		} else if !quiet {
-			response.Deleted = append(response.Deleted, deletedObject{Key: object.Key})
+			response.Deleted = append(response.Deleted, deletedObject(object))
 		}
 	}
 
 	writeXMLResponse(w, http.StatusOK, response)
 }
 
-func (h *Handler) handleHeadObject(w http.ResponseWriter, _ *http.Request, bucket, key string) {
-	if !h.store.BucketExists(bucket) {
-		w.WriteHeader(http.StatusNotFound)
-		return
-	}
-
+func (h *Handler) handleHeadObject(w http.ResponseWriter, r *http.Request, bucket, key string) {
 	info, err := h.store.HeadObject(bucket, key)
 	if err != nil {
-		w.WriteHeader(http.StatusNotFound)
+		writeStorageError(w, r, err)
 		return
 	}
 
@@ -527,6 +517,30 @@ func (h *Handler) handleHeadObject(w http.ResponseWriter, _ *http.Request, bucke
 	w.Header().Set("ETag", fmt.Sprintf("\"%s\"", info.ETag))
 	w.Header().Set("Last-Modified", info.LastModified.UTC().Format(http.TimeFormat))
 	w.WriteHeader(http.StatusOK)
+}
+
+func writeStorageError(w http.ResponseWriter, r *http.Request, err error) {
+	status, code, msg := mapStorageError(err)
+	if r.Method == http.MethodHead {
+		w.WriteHeader(status)
+		return
+	}
+	writeErrorResponse(w, status, code, msg)
+}
+
+func mapStorageError(err error) (status int, code, message string) {
+	switch {
+	case errors.Is(err, storage.ErrInvalidBucket):
+		return http.StatusBadRequest, "InvalidBucketName", "The specified bucket is not valid"
+	case errors.Is(err, storage.ErrInvalidKey):
+		return http.StatusBadRequest, "InvalidArgument", "The specified key is not valid"
+	case errors.Is(err, storage.ErrBucketNotFound):
+		return http.StatusNotFound, "NoSuchBucket", "The specified bucket does not exist"
+	case errors.Is(err, storage.ErrObjectNotFound):
+		return http.StatusNotFound, "NoSuchKey", "The specified key does not exist"
+	default:
+		return http.StatusInternalServerError, "InternalError", err.Error()
+	}
 }
 
 type xmlOwner struct {

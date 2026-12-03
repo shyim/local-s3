@@ -10,7 +10,7 @@ generate: tailwind
 	templ generate
 
 tailwind:
-	npx @tailwindcss/cli -i static/input.css -o static/output.css --minify
+	npx @tailwindcss/cli -i internal/static/input.css -o internal/static/output.css --minify
 
 clean:
 	rm -f local-s3

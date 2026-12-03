@@ -170,11 +170,13 @@ The built-in web UI is available at `/_ui` and provides:
 
 ```
 .
-├── main.go           # Entry point
-├── auth/             # AWS SigV4 authentication and account configuration
-├── s3/               # S3 API request handler
-├── storage/          # Filesystem-backed object storage
-├── ui/               # Web UI (templ templates + handlers)
+├── main.go               # Entry point
+├── internal/
+│   ├── auth/             # AWS SigV4 authentication and account configuration
+│   ├── s3/               # S3 API request handler
+│   ├── static/           # Embedded Tailwind CSS assets
+│   ├── storage/          # Filesystem-backed object storage
+│   └── ui/               # Web UI (templ templates + handlers)
 ├── Dockerfile
 └── Makefile
 ```

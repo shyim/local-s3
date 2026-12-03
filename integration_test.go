@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -22,10 +23,10 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
-	"github.com/shyim/local-s3/auth"
-	s3handler "github.com/shyim/local-s3/s3"
-	"github.com/shyim/local-s3/storage"
-	"github.com/shyim/local-s3/ui"
+	"github.com/shyim/local-s3/internal/auth"
+	s3handler "github.com/shyim/local-s3/internal/s3"
+	"github.com/shyim/local-s3/internal/storage"
+	"github.com/shyim/local-s3/internal/ui"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -78,6 +79,7 @@ func setupTestServer(t *testing.T) (*s3.Client, func()) {
 	cleanup := func() {
 		server.Close()
 		listener.Close()
+		_ = store.Close()
 		os.RemoveAll(dataDir)
 	}
 
@@ -174,6 +176,7 @@ func TestPutGetObject(t *testing.T) {
 func TestPutObjectAwsChunkedUpload(t *testing.T) {
 	store, err := storage.New(t.TempDir())
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
 	require.NoError(t, store.EnsureBucket("test-bucket"))
 	handler := s3handler.NewHandler(store, nil)
 
@@ -210,6 +213,7 @@ func TestPutObjectAwsChunkedUpload(t *testing.T) {
 func TestPutObjectAwsChunkedMultiChunk(t *testing.T) {
 	store, err := storage.New(t.TempDir())
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
 	require.NoError(t, store.EnsureBucket("test-bucket"))
 	handler := s3handler.NewHandler(store, nil)
 
@@ -240,6 +244,7 @@ func TestPutObjectAwsChunkedMultiChunk(t *testing.T) {
 func TestPutObjectAwsChunkedBadChecksum(t *testing.T) {
 	store, err := storage.New(t.TempDir())
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
 	require.NoError(t, store.EnsureBucket("test-bucket"))
 	handler := s3handler.NewHandler(store, nil)
 
@@ -280,6 +285,7 @@ func TestPutObjectAwsChunkedBadChecksum(t *testing.T) {
 func TestPutObjectAwsChunkedRejectsInvalidDeclarations(t *testing.T) {
 	store, err := storage.New(t.TempDir())
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
 	require.NoError(t, store.EnsureBucket("test-bucket"))
 	handler := s3handler.NewHandler(store, nil)
 
@@ -495,13 +501,15 @@ func TestDeleteObjectsMissingBucket(t *testing.T) {
 }
 
 func TestDeleteObjectsRejectsMalformedAndUnsafeKeys(t *testing.T) {
-	store, err := storage.New(t.TempDir())
+	dataDir := t.TempDir()
+	store, err := storage.New(dataDir)
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
 	require.NoError(t, store.EnsureBucket("test-bucket"))
 	require.NoError(t, store.EnsureBucket("empty-bucket"))
 	_, err = store.PutObject("test-bucket", "keep.txt", bytes.NewReader([]byte("keep")))
 	require.NoError(t, err)
-	outsidePath := store.ObjectPath("test-bucket", "../outside.txt")
+	outsidePath := filepath.Join(dataDir, "outside.txt")
 	require.NoError(t, os.WriteFile(outsidePath, []byte("outside"), 0o600))
 	handler := s3handler.NewHandler(store, nil)
 
@@ -640,6 +648,7 @@ func TestReadOnlyAccount(t *testing.T) {
 
 	store, err := storage.New(dataDir)
 	require.NoError(t, err)
+	defer func() { _ = store.Close() }()
 	store.EnsureBucket("test-bucket")
 
 	accounts := []auth.Account{
@@ -768,6 +777,7 @@ func TestBucketRestriction(t *testing.T) {
 
 	store, err := storage.New(dataDir)
 	require.NoError(t, err)
+	defer func() { _ = store.Close() }()
 	store.EnsureBucket("allowed-bucket")
 	store.EnsureBucket("forbidden-bucket")
 
@@ -823,4 +833,130 @@ func TestBucketRestriction(t *testing.T) {
 
 	require.Len(t, result.Buckets, 1)
 	assert.Equal(t, "allowed-bucket", *result.Buckets[0].Name)
+}
+
+func TestS3StorageHardeningAndListing(t *testing.T) {
+	dataDir := t.TempDir()
+	store, err := storage.New(dataDir)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	require.NoError(t, store.EnsureBucket("test-bucket"))
+	_, err = store.PutObject("test-bucket", "a.txt", strings.NewReader("a"))
+	require.NoError(t, err)
+	_, err = store.PutObject("test-bucket", "docs/readme.txt", strings.NewReader("readme"))
+	require.NoError(t, err)
+	_, err = store.PutObject("test-bucket", "z.txt", strings.NewReader("z"))
+	require.NoError(t, err)
+
+	outsidePath := filepath.Join(dataDir, "outside.txt")
+	require.NoError(t, os.WriteFile(outsidePath, []byte("secret"), 0o600))
+
+	handler := s3handler.NewHandler(store, nil)
+
+	t.Run("rejects invalid bucket names", func(t *testing.T) {
+		for _, tc := range []struct {
+			method string
+			target string
+		}{
+			{http.MethodPut, "/.uploads"},
+			{http.MethodGet, "/.uploads"},
+			{http.MethodHead, "/.uploads"},
+			{http.MethodGet, "/UPPER/key.txt"},
+			{http.MethodPut, "/UPPER/key.txt"},
+			{http.MethodDelete, "/UPPER/key.txt"},
+		} {
+			resp := httptest.NewRecorder()
+			handler.ServeHTTP(resp, httptest.NewRequest(tc.method, tc.target, nil))
+			assert.Equal(t, http.StatusBadRequest, resp.Code, "%s %s", tc.method, tc.target)
+			if tc.method == http.MethodHead {
+				assert.Empty(t, resp.Body.String())
+			} else {
+				assert.Contains(t, resp.Body.String(), "<Code>InvalidBucketName</Code>")
+			}
+		}
+	})
+
+	t.Run("rejects traversal keys on object operations", func(t *testing.T) {
+		for _, tc := range []struct {
+			method string
+			target string
+		}{
+			{http.MethodGet, "/test-bucket/../outside.txt"},
+			{http.MethodHead, "/test-bucket/../outside.txt"},
+			{http.MethodPut, "/test-bucket/../pwn.txt"},
+			{http.MethodDelete, "/test-bucket/../outside.txt"},
+			{http.MethodGet, "/test-bucket/docs/../../outside.txt"},
+		} {
+			resp := httptest.NewRecorder()
+			handler.ServeHTTP(resp, httptest.NewRequest(tc.method, tc.target, strings.NewReader("x")))
+			assert.Equal(t, http.StatusBadRequest, resp.Code, "%s %s", tc.method, tc.target)
+			if tc.method == http.MethodHead {
+				assert.Empty(t, resp.Body.String())
+			} else {
+				assert.Contains(t, resp.Body.String(), "<Code>InvalidArgument</Code>")
+			}
+		}
+
+		content, err := os.ReadFile(outsidePath)
+		require.NoError(t, err)
+		assert.Equal(t, "secret", string(content))
+		_, err = os.Stat(filepath.Join(dataDir, "pwn.txt"))
+		assert.True(t, os.IsNotExist(err))
+	})
+
+	t.Run("directory paths behave as missing keys not objects", func(t *testing.T) {
+		getResp := httptest.NewRecorder()
+		handler.ServeHTTP(getResp, httptest.NewRequest(http.MethodGet, "/test-bucket/docs", nil))
+		assert.Equal(t, http.StatusNotFound, getResp.Code)
+		assert.Contains(t, getResp.Body.String(), "<Code>NoSuchKey</Code>")
+
+		headResp := httptest.NewRecorder()
+		handler.ServeHTTP(headResp, httptest.NewRequest(http.MethodHead, "/test-bucket/docs", nil))
+		assert.Equal(t, http.StatusNotFound, headResp.Code)
+		assert.Empty(t, headResp.Body.String())
+
+		delResp := httptest.NewRecorder()
+		handler.ServeHTTP(delResp, httptest.NewRequest(http.MethodDelete, "/test-bucket/docs", nil))
+		assert.Equal(t, http.StatusNoContent, delResp.Code)
+
+		// Underlying file inside docs/ must remain untouched.
+		_, err := store.HeadObject("test-bucket", "docs/readme.txt")
+		assert.NoError(t, err)
+	})
+
+	t.Run("delete object on missing bucket returns NoSuchBucket", func(t *testing.T) {
+		resp := httptest.NewRecorder()
+		handler.ServeHTTP(resp, httptest.NewRequest(http.MethodDelete, "/missing-bucket/file.txt", nil))
+		assert.Equal(t, http.StatusNotFound, resp.Code)
+		assert.Contains(t, resp.Body.String(), "<Code>NoSuchBucket</Code>")
+	})
+
+	t.Run("list objects v2 max-keys edge cases", func(t *testing.T) {
+		// max-keys=0 returns empty result with IsTruncated=false.
+		resp := httptest.NewRecorder()
+		handler.ServeHTTP(resp, httptest.NewRequest(http.MethodGet, "/test-bucket?list-type=2&max-keys=0", nil))
+		require.Equal(t, http.StatusOK, resp.Code)
+		assert.Contains(t, resp.Body.String(), "<KeyCount>0</KeyCount>")
+		assert.Contains(t, resp.Body.String(), "<IsTruncated>false</IsTruncated>")
+
+		// Invalid/negative max-keys returns 400 InvalidArgument.
+		for _, q := range []string{"-1", "abc"} {
+			resp := httptest.NewRecorder()
+			handler.ServeHTTP(resp, httptest.NewRequest(http.MethodGet, "/test-bucket?list-type=2&max-keys="+q, nil))
+			assert.Equal(t, http.StatusBadRequest, resp.Code)
+			assert.Contains(t, resp.Body.String(), "<Code>InvalidArgument</Code>")
+		}
+
+		// Combined objects + common prefixes truncated by max-keys=2 ("a.txt", "docs/").
+		resp = httptest.NewRecorder()
+		handler.ServeHTTP(resp, httptest.NewRequest(http.MethodGet, "/test-bucket?list-type=2&delimiter=/&max-keys=2", nil))
+		require.Equal(t, http.StatusOK, resp.Code)
+		body := resp.Body.String()
+		assert.Contains(t, body, "<KeyCount>2</KeyCount>")
+		assert.Contains(t, body, "<IsTruncated>true</IsTruncated>")
+		assert.Contains(t, body, "<Key>a.txt</Key>")
+		assert.Contains(t, body, "<Prefix>docs/</Prefix>")
+		assert.NotContains(t, body, "<Key>z.txt</Key>")
+	})
 }

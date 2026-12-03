@@ -1,0 +1,412 @@
+package storage
+
+import (
+	"bytes"
+	"crypto/md5"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func newTestStorage(t *testing.T) (*Storage, string) {
+	t.Helper()
+	dir := t.TempDir()
+	store, err := New(dir)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		assert.NoError(t, store.Close())
+	})
+	return store, dir
+}
+
+func md5Hex(s string) string {
+	sum := md5.Sum([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+func TestValidateBucket(t *testing.T) {
+	valid := []string{
+		"abc",
+		"test-bucket",
+		"my.bucket.123",
+		"a1b",
+		strings.Repeat("a", 63),
+	}
+	for _, name := range valid {
+		assert.NoError(t, ValidateBucket(name), "expected valid bucket %q", name)
+	}
+
+	invalid := []string{
+		"",
+		"ab",
+		strings.Repeat("a", 64),
+		".uploads",
+		".hidden",
+		"trailing.",
+		"-leading",
+		"trailing-",
+		"two..dots",
+		"UpperCase",
+		"under_score",
+		"../escape",
+		"foo/bar",
+		`foo\bar`,
+		"foo\x00bar",
+		"..",
+		".",
+	}
+	for _, name := range invalid {
+		err := ValidateBucket(name)
+		assert.ErrorIs(t, err, ErrInvalidBucket, "expected invalid bucket %q", name)
+	}
+}
+
+func TestValidateKey(t *testing.T) {
+	valid := []string{
+		"file.txt",
+		"a/b/c/deep.txt",
+		"folder/.keep",
+		".hidden",
+		"dir/my file (1).txt",
+		"foo..bar",
+	}
+	for _, key := range valid {
+		assert.NoError(t, ValidateKey(key), "expected valid key %q", key)
+	}
+
+	invalid := []string{
+		"",
+		"/",
+		"/leading.txt",
+		"trailing/",
+		"a//b.txt",
+		".",
+		"..",
+		"../outside.txt",
+		"a/../b.txt",
+		"a/./b.txt",
+		`a\b.txt`,
+		"a\x00b.txt",
+	}
+	for _, key := range invalid {
+		err := ValidateKey(key)
+		assert.ErrorIs(t, err, ErrInvalidKey, "expected invalid key %q", key)
+	}
+}
+
+func TestNewCleansStaleUploads(t *testing.T) {
+	dir := t.TempDir()
+	staleDir := filepath.Join(dir, uploadsDir)
+	require.NoError(t, os.MkdirAll(staleDir, 0o700))
+	staleFile := filepath.Join(staleDir, "put-stale")
+	require.NoError(t, os.WriteFile(staleFile, []byte("orphan"), 0o600))
+
+	store, err := New(dir)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, store.Close()) })
+
+	entries, err := os.ReadDir(staleDir)
+	require.NoError(t, err)
+	assert.Empty(t, entries)
+}
+
+func TestBucketLifecycle(t *testing.T) {
+	store, _ := newTestStorage(t)
+
+	assert.False(t, store.BucketExists("my-bucket"))
+	_, err := store.HeadBucket("my-bucket")
+	assert.ErrorIs(t, err, ErrBucketNotFound)
+
+	require.NoError(t, store.EnsureBucket("b-second"))
+	require.NoError(t, store.EnsureBucket("a-first"))
+	// Idempotent creation
+	require.NoError(t, store.EnsureBucket("a-first"))
+
+	assert.True(t, store.BucketExists("a-first"))
+	info, err := store.HeadBucket("a-first")
+	require.NoError(t, err)
+	assert.Equal(t, "a-first", info.Name)
+	assert.False(t, info.CreationDate.IsZero())
+
+	buckets, err := store.ListBuckets()
+	require.NoError(t, err)
+	require.Len(t, buckets, 2)
+	assert.Equal(t, "a-first", buckets[0].Name)
+	assert.Equal(t, "b-second", buckets[1].Name)
+
+	// Delete bucket with nested objects
+	_, err = store.PutObject("a-first", "nested/file.txt", strings.NewReader("data"))
+	require.NoError(t, err)
+	require.NoError(t, store.DeleteBucket("a-first"))
+	assert.False(t, store.BucketExists("a-first"))
+
+	assert.ErrorIs(t, store.DeleteBucket("a-first"), ErrBucketNotFound)
+	assert.ErrorIs(t, store.EnsureBucket(".uploads"), ErrInvalidBucket)
+	assert.ErrorIs(t, store.DeleteBucket("../escape"), ErrInvalidBucket)
+}
+
+func TestObjectCRUDAndDirSafety(t *testing.T) {
+	store, dir := newTestStorage(t)
+	require.NoError(t, store.EnsureBucket("test-bucket"))
+
+	// Put to missing bucket fails fast and does not create bucket.
+	_, err := store.PutObject("missing-bucket", "a.txt", strings.NewReader("hello"))
+	assert.ErrorIs(t, err, ErrBucketNotFound)
+	assert.False(t, store.BucketExists("missing-bucket"))
+
+	// Put object
+	info, err := store.PutObject("test-bucket", "docs/readme.txt", strings.NewReader("hello world"))
+	require.NoError(t, err)
+	assert.Equal(t, "docs/readme.txt", info.Key)
+	assert.Equal(t, int64(11), info.Size)
+	assert.Equal(t, md5Hex("hello world"), info.ETag)
+	assert.Equal(t, "text/plain", info.ContentType)
+
+	// Get object
+	rc, gotInfo, err := store.GetObject("test-bucket", "docs/readme.txt")
+	require.NoError(t, err)
+	data, err := io.ReadAll(rc)
+	require.NoError(t, err)
+	require.NoError(t, rc.Close())
+	assert.Equal(t, "hello world", string(data))
+	assert.Equal(t, info.ETag, gotInfo.ETag)
+
+	// Head object
+	headInfo, err := store.HeadObject("test-bucket", "docs/readme.txt")
+	require.NoError(t, err)
+	assert.Equal(t, info.Size, headInfo.Size)
+	assert.Equal(t, info.ETag, headInfo.ETag)
+
+	// Directory path must return ErrObjectNotFound on Get/Head and be a no-op on Delete.
+	_, _, err = store.GetObject("test-bucket", "docs")
+	assert.ErrorIs(t, err, ErrObjectNotFound)
+	_, err = store.HeadObject("test-bucket", "docs")
+	assert.ErrorIs(t, err, ErrObjectNotFound)
+	require.NoError(t, store.DeleteObject("test-bucket", "docs"))
+	_, err = store.HeadObject("test-bucket", "docs/readme.txt")
+	require.NoError(t, err)
+
+	// Treating an existing file as a parent dir (ENOTDIR) returns ErrObjectNotFound.
+	_, _, err = store.GetObject("test-bucket", "docs/readme.txt/child")
+	assert.ErrorIs(t, err, ErrObjectNotFound)
+	_, err = store.HeadObject("test-bucket", "docs/readme.txt/child")
+	assert.ErrorIs(t, err, ErrObjectNotFound)
+
+	// Delete missing key in existing bucket is a no-op; missing bucket is ErrBucketNotFound.
+	require.NoError(t, store.DeleteObject("test-bucket", "does-not-exist.txt"))
+	assert.ErrorIs(t, store.DeleteObject("missing-bucket", "a.txt"), ErrBucketNotFound)
+
+	// Deleting nested object prunes empty parent directories up to bucket root, keeping bucket intact.
+	require.NoError(t, store.DeleteObject("test-bucket", "docs/readme.txt"))
+	assert.True(t, store.BucketExists("test-bucket"))
+	_, err = os.Stat(filepath.Join(dir, "test-bucket", "docs"))
+	assert.True(t, os.IsNotExist(err))
+}
+
+type failingReader struct {
+	err error
+}
+
+func (f failingReader) Read([]byte) (int, error) {
+	return 0, f.err
+}
+
+func TestPutObjectAtomicRollbackAndCleanup(t *testing.T) {
+	store, dir := newTestStorage(t)
+	require.NoError(t, store.EnsureBucket("test-bucket"))
+
+	_, err := store.PutObject("test-bucket", "file.txt", strings.NewReader("original"))
+	require.NoError(t, err)
+
+	boom := errors.New("stream aborted")
+	_, err = store.PutObject("test-bucket", "file.txt", io.MultiReader(strings.NewReader("partial"), failingReader{err: boom}))
+	assert.ErrorIs(t, err, boom)
+
+	// Original object remains intact.
+	rc, _, err := store.GetObject("test-bucket", "file.txt")
+	require.NoError(t, err)
+	got, err := io.ReadAll(rc)
+	require.NoError(t, err)
+	require.NoError(t, rc.Close())
+	assert.Equal(t, "original", string(got))
+
+	// No temp files left behind in .uploads.
+	entries, err := os.ReadDir(filepath.Join(dir, uploadsDir))
+	require.NoError(t, err)
+	assert.Empty(t, entries)
+}
+
+func TestPathTraversalAndSymlinkContainment(t *testing.T) {
+	store, dir := newTestStorage(t)
+	require.NoError(t, store.EnsureBucket("test-bucket"))
+
+	outsideFile := filepath.Join(dir, "secret.txt")
+	require.NoError(t, os.WriteFile(outsideFile, []byte("top-secret"), 0o600))
+
+	// Lexical traversal rejected across all operations.
+	_, err := store.PutObject("test-bucket", "../escape.txt", strings.NewReader("pwn"))
+	assert.ErrorIs(t, err, ErrInvalidKey)
+	_, _, err = store.GetObject("test-bucket", "../secret.txt")
+	assert.ErrorIs(t, err, ErrInvalidKey)
+	_, err = store.HeadObject("test-bucket", "../secret.txt")
+	assert.ErrorIs(t, err, ErrInvalidKey)
+	err = store.DeleteObject("test-bucket", "../secret.txt")
+	assert.ErrorIs(t, err, ErrInvalidKey)
+
+	// Symlink inside bucket pointing outside bucket must be blocked by os.Root.
+	symlinkPath := filepath.Join(dir, "test-bucket", "escape-link.txt")
+	require.NoError(t, os.Symlink(outsideFile, symlinkPath))
+
+	_, _, err = store.GetObject("test-bucket", "escape-link.txt")
+	assert.Error(t, err)
+	_, err = store.HeadObject("test-bucket", "escape-link.txt")
+	assert.Error(t, err)
+
+	// Escaping symlink must not appear in ListObjects.
+	res, err := store.ListObjects("test-bucket", ListOptions{})
+	require.NoError(t, err)
+	assert.Empty(t, res.Objects)
+
+	// Secret outside file must still exist untouched.
+	content, err := os.ReadFile(outsideFile)
+	require.NoError(t, err)
+	assert.Equal(t, "top-secret", string(content))
+}
+
+func TestListObjectsPrefixDelimiterMaxKeysAndETags(t *testing.T) {
+	store, dir := newTestStorage(t)
+	require.NoError(t, store.EnsureBucket("test-bucket"))
+
+	files := map[string]string{
+		"a.txt":            "a",
+		"docs/a/1.txt":     "1",
+		"docs/b/2.txt":     "2",
+		"docs/readme.txt":  "readme",
+		"images/photo.jpg": "photo",
+		"z.txt":            "z",
+	}
+	for key, content := range files {
+		_, err := store.PutObject("test-bucket", key, strings.NewReader(content))
+		require.NoError(t, err)
+	}
+
+	// Empty directory inside bucket must not produce a common prefix.
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "test-bucket", "empty-dir"), 0o755))
+
+	// List with delimiter "/"
+	res, err := store.ListObjects("test-bucket", ListOptions{Delimiter: "/"})
+	require.NoError(t, err)
+	assert.False(t, res.IsTruncated)
+	assert.Equal(t, []string{"docs/", "images/"}, res.CommonPrefixes)
+	require.Len(t, res.Objects, 2)
+	assert.Equal(t, "a.txt", res.Objects[0].Key)
+	assert.Equal(t, md5Hex("a"), res.Objects[0].ETag)
+	assert.Equal(t, "z.txt", res.Objects[1].Key)
+
+	// MaxKeys applies to merged sorted objects + common prefixes:
+	// Merged order: ["a.txt", "docs/", "images/", "z.txt"]
+	res, err = store.ListObjects("test-bucket", ListOptions{Delimiter: "/", MaxKeys: 2})
+	require.NoError(t, err)
+	assert.True(t, res.IsTruncated)
+	assert.Equal(t, []string{"docs/"}, res.CommonPrefixes)
+	require.Len(t, res.Objects, 1)
+	assert.Equal(t, "a.txt", res.Objects[0].Key)
+
+	// Prefix filtering with delimiter
+	res, err = store.ListObjects("test-bucket", ListOptions{Prefix: "docs/", Delimiter: "/"})
+	require.NoError(t, err)
+	assert.False(t, res.IsTruncated)
+	assert.Equal(t, []string{"docs/a/", "docs/b/"}, res.CommonPrefixes)
+	require.Len(t, res.Objects, 1)
+	assert.Equal(t, "docs/readme.txt", res.Objects[0].Key)
+
+	// Partial prefix (not ending in slash)
+	res, err = store.ListObjects("test-bucket", ListOptions{Prefix: "doc"})
+	require.NoError(t, err)
+	require.Len(t, res.Objects, 3)
+
+	// SkipETag omits MD5 computation
+	res, err = store.ListObjects("test-bucket", ListOptions{SkipETag: true})
+	require.NoError(t, err)
+	require.Len(t, res.Objects, len(files))
+	for _, obj := range res.Objects {
+		assert.Empty(t, obj.ETag)
+	}
+}
+
+func TestETagCacheUpdatesAndExternalInvalidation(t *testing.T) {
+	store, dir := newTestStorage(t)
+	require.NoError(t, store.EnsureBucket("test-bucket"))
+
+	info1, err := store.PutObject("test-bucket", "k.txt", strings.NewReader("v1"))
+	require.NoError(t, err)
+	assert.Equal(t, md5Hex("v1"), info1.ETag)
+
+	// Overwrite updates cache immediately even with same length.
+	info2, err := store.PutObject("test-bucket", "k.txt", strings.NewReader("v2"))
+	require.NoError(t, err)
+	assert.Equal(t, md5Hex("v2"), info2.ETag)
+
+	head, err := store.HeadObject("test-bucket", "k.txt")
+	require.NoError(t, err)
+	assert.Equal(t, md5Hex("v2"), head.ETag)
+
+	// External modification with different size/mtime invalidates cached ETag.
+	diskPath := filepath.Join(dir, "test-bucket", "k.txt")
+	require.NoError(t, os.WriteFile(diskPath, []byte("external-update"), 0o600))
+	future := time.Now().Add(time.Second)
+	require.NoError(t, os.Chtimes(diskPath, future, future))
+
+	rc, getInfo, err := store.GetObject("test-bucket", "k.txt")
+	require.NoError(t, err)
+	body, err := io.ReadAll(rc)
+	require.NoError(t, err)
+	require.NoError(t, rc.Close())
+	assert.Equal(t, "external-update", string(body))
+	assert.Equal(t, md5Hex("external-update"), getInfo.ETag)
+}
+
+func TestConcurrentOperations(t *testing.T) {
+	store, _ := newTestStorage(t)
+	require.NoError(t, store.EnsureBucket("test-bucket"))
+
+	const workers = 8
+	const iters = 25
+
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := range workers {
+		go func(id int) {
+			defer wg.Done()
+			for i := range iters {
+				key := fmt.Sprintf("dir-%d/sub/item-%d.txt", id%3, i%5)
+				payload := fmt.Sprintf("worker-%d-iter-%d", id, i)
+
+				_, err := store.PutObject("test-bucket", key, bytes.NewBufferString(payload))
+				assert.NoError(t, err)
+
+				if rc, _, err := store.GetObject("test-bucket", key); err == nil {
+					_, _ = io.ReadAll(rc)
+					_ = rc.Close()
+				}
+
+				_, _ = store.HeadObject("test-bucket", key)
+				_, err = store.ListObjects("test-bucket", ListOptions{Prefix: "dir-", Delimiter: "/"})
+				assert.NoError(t, err)
+
+				assert.NoError(t, store.DeleteObject("test-bucket", key))
+			}
+		}(w)
+	}
+	wg.Wait()
+}

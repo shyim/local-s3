@@ -1,16 +1,17 @@
 package ui
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 
-	"github.com/shyim/local-s3/auth"
-	"github.com/shyim/local-s3/static"
-	"github.com/shyim/local-s3/storage"
+	"github.com/shyim/local-s3/internal/auth"
+	"github.com/shyim/local-s3/internal/static"
+	"github.com/shyim/local-s3/internal/storage"
 )
 
-func Register(mux *http.ServeMux, store *storage.Storage, accounts []auth.Account) {
+func Register(mux *http.ServeMux, store storage.Store, accounts []auth.Account) {
 	h := &uiHandler{store: store, accounts: accounts}
 
 	mux.HandleFunc("GET /_ui", h.handleIndex)
@@ -25,7 +26,7 @@ func Register(mux *http.ServeMux, store *storage.Storage, accounts []auth.Accoun
 }
 
 type uiHandler struct {
-	store    *storage.Storage
+	store    storage.Store
 	accounts []auth.Account
 }
 
@@ -42,22 +43,12 @@ func (h *uiHandler) handleIndex(w http.ResponseWriter, r *http.Request) {
 
 func (h *uiHandler) handleBucket(w http.ResponseWriter, r *http.Request) {
 	bucket := r.PathValue("bucket")
-	if !h.store.BucketExists(bucket) {
-		http.Error(w, "Bucket not found", http.StatusNotFound)
-		return
-	}
-
 	h.renderBrowse(w, r, bucket, "")
 }
 
 func (h *uiHandler) handleBrowse(w http.ResponseWriter, r *http.Request) {
 	bucket := r.PathValue("bucket")
 	prefix := r.PathValue("path")
-
-	if !h.store.BucketExists(bucket) {
-		http.Error(w, "Bucket not found", http.StatusNotFound)
-		return
-	}
 
 	// Ensure prefix ends with / for directory browsing
 	if prefix != "" && !strings.HasSuffix(prefix, "/") {
@@ -68,13 +59,18 @@ func (h *uiHandler) handleBrowse(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *uiHandler) renderBrowse(w http.ResponseWriter, r *http.Request, bucket, prefix string) {
-	objects, commonPrefixes, _, err := h.store.ListObjects(bucket, prefix, "/", 1000)
+	result, err := h.store.ListObjects(bucket, storage.ListOptions{
+		Prefix:    prefix,
+		Delimiter: "/",
+		MaxKeys:   1000,
+		SkipETag:  true,
+	})
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeStorageError(w, err)
 		return
 	}
 
-	component := browsePage(bucket, prefix, objects, commonPrefixes)
+	component := browsePage(bucket, prefix, result.Objects, result.CommonPrefixes)
 	component.Render(r.Context(), w)
 }
 
@@ -98,7 +94,7 @@ func (h *uiHandler) handleUpload(w http.ResponseWriter, r *http.Request) {
 
 	_, err = h.store.PutObject(bucket, key, file)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeStorageError(w, err)
 		return
 	}
 
@@ -114,7 +110,7 @@ func (h *uiHandler) handleDelete(w http.ResponseWriter, r *http.Request) {
 	key := r.FormValue("key")
 
 	if err := h.store.DeleteObject(bucket, key); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeStorageError(w, err)
 		return
 	}
 
@@ -143,7 +139,7 @@ func (h *uiHandler) handleCreateFolder(w http.ResponseWriter, r *http.Request) {
 	key := prefix + folderName + "/.keep"
 	_, err := h.store.PutObject(bucket, key, strings.NewReader(""))
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeStorageError(w, err)
 		return
 	}
 
@@ -162,7 +158,7 @@ func (h *uiHandler) handleCreateBucket(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := h.store.EnsureBucket(name); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeStorageError(w, err)
 		return
 	}
 
@@ -173,9 +169,20 @@ func (h *uiHandler) handleDeleteBucket(w http.ResponseWriter, r *http.Request) {
 	bucket := r.PathValue("bucket")
 
 	if err := h.store.DeleteBucket(bucket); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeStorageError(w, err)
 		return
 	}
 
 	http.Redirect(w, r, "/_ui", http.StatusSeeOther)
+}
+
+func writeStorageError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, storage.ErrInvalidBucket), errors.Is(err, storage.ErrInvalidKey):
+		http.Error(w, err.Error(), http.StatusBadRequest)
+	case errors.Is(err, storage.ErrBucketNotFound), errors.Is(err, storage.ErrObjectNotFound):
+		http.Error(w, err.Error(), http.StatusNotFound)
+	default:
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+	}
 }

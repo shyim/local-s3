@@ -7,10 +7,10 @@ import (
 	"os"
 	"strings"
 
-	"github.com/shyim/local-s3/auth"
-	"github.com/shyim/local-s3/s3"
-	"github.com/shyim/local-s3/storage"
-	"github.com/shyim/local-s3/ui"
+	"github.com/shyim/local-s3/internal/auth"
+	"github.com/shyim/local-s3/internal/s3"
+	"github.com/shyim/local-s3/internal/storage"
+	"github.com/shyim/local-s3/internal/ui"
 )
 
 func main() {
@@ -29,6 +29,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("Failed to initialize storage: %v", err)
 	}
+	defer func() { _ = store.Close() }()
 
 	accounts := auth.LoadFromEnv()
 
