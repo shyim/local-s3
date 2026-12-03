@@ -55,7 +55,7 @@ func setupTestServer(t *testing.T) (*s3.Client, func()) {
 
 	mux := http.NewServeMux()
 	ui.Register(mux, store, accounts)
-	mux.Handle("/", s3handler.NewHandler(store, accounts))
+	mux.Handle("/", s3handler.NewHandler(store, auth.NewAuthenticator(accounts)))
 
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -662,7 +662,7 @@ func TestReadOnlyAccount(t *testing.T) {
 
 	mux := http.NewServeMux()
 	ui.Register(mux, store, accounts)
-	mux.Handle("/", s3handler.NewHandler(store, accounts))
+	mux.Handle("/", s3handler.NewHandler(store, auth.NewAuthenticator(accounts)))
 
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -792,7 +792,7 @@ func TestBucketRestriction(t *testing.T) {
 
 	mux := http.NewServeMux()
 	ui.Register(mux, store, accounts)
-	mux.Handle("/", s3handler.NewHandler(store, accounts))
+	mux.Handle("/", s3handler.NewHandler(store, auth.NewAuthenticator(accounts)))
 
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -959,4 +959,53 @@ func TestS3StorageHardeningAndListing(t *testing.T) {
 		assert.Contains(t, body, "<Prefix>docs/</Prefix>")
 		assert.NotContains(t, body, "<Key>z.txt</Key>")
 	})
+}
+
+func TestSpecialCharObjectKeySigV4(t *testing.T) {
+	client, cleanup := setupTestServer(t)
+	defer cleanup()
+
+	ctx := context.TODO()
+
+	_, err := client.CreateBucket(ctx, &s3.CreateBucketInput{
+		Bucket: aws.String("test-bucket"),
+	})
+	require.NoError(t, err)
+
+	key := "dir/my file+1 (café) 100%.txt"
+	content := []byte("special chars content")
+
+	_, err = client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket: aws.String("test-bucket"),
+		Key:    aws.String(key),
+		Body:   bytes.NewReader(content),
+	})
+	require.NoError(t, err)
+
+	got, err := client.GetObject(ctx, &s3.GetObjectInput{
+		Bucket: aws.String("test-bucket"),
+		Key:    aws.String(key),
+	})
+	require.NoError(t, err)
+	defer func() { _ = got.Body.Close() }()
+
+	body, err := io.ReadAll(got.Body)
+	require.NoError(t, err)
+	assert.Equal(t, content, body)
+
+	presignClient := s3.NewPresignClient(client)
+	presigned, err := presignClient.PresignGetObject(ctx, &s3.GetObjectInput{
+		Bucket: aws.String("test-bucket"),
+		Key:    aws.String(key),
+	})
+	require.NoError(t, err)
+
+	resp, err := http.Get(presigned.URL)
+	require.NoError(t, err)
+	defer func() { _ = resp.Body.Close() }()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+
+	presignedBody, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	assert.Equal(t, content, presignedBody)
 }

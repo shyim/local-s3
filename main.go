@@ -53,7 +53,7 @@ func main() {
 	ui.Register(mux, store, accounts)
 
 	// S3 API catch-all
-	s3Handler := s3.NewHandler(store, accounts)
+	s3Handler := s3.NewHandler(store, auth.NewAuthenticator(accounts))
 	mux.Handle("/", s3Handler)
 
 	log.Printf("Starting S3-compatible server on %s", *addr)

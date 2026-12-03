@@ -16,21 +16,18 @@ import (
 )
 
 type Handler struct {
-	store    storage.Store
-	accounts []auth.Account
+	store storage.Store
+	auth  *auth.Authenticator
 }
 
-func NewHandler(store storage.Store, accounts []auth.Account) *Handler {
-	return &Handler{store: store, accounts: accounts}
+func NewHandler(store storage.Store, authenticator *auth.Authenticator) *Handler {
+	return &Handler{store: store, auth: authenticator}
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Authenticate
-	account := auth.VerifyRequest(h.accounts, r)
-	if account == nil && r.URL.Query().Has("X-Amz-Algorithm") {
-		account = auth.VerifyPresignedRequest(h.accounts, r)
-	}
-	if account == nil && len(h.accounts) > 0 {
+	account, ok := h.auth.Authenticate(r)
+	if !ok {
 		writeErrorResponse(w, http.StatusForbidden, "AccessDenied", "Access Denied")
 		return
 	}
