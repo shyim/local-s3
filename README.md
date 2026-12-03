@@ -106,11 +106,13 @@ If no accounts are configured, the server allows unauthenticated access.
 |---|---|---|
 | ListBuckets | `GET /` | |
 | CreateBucket | `PUT /<bucket>` | |
+| DeleteBucket | `DELETE /<bucket>` | |
 | HeadBucket | `HEAD /<bucket>` | |
 | ListObjects | `GET /<bucket>` | |
 | ListObjectsV2 | `GET /<bucket>?list-type=2` | |
 | PutObject | `PUT /<bucket>/<key>` | |
-| GetObject | `GET /<bucket>/<key>` | |
+| CopyObject | `PUT /<bucket>/<key>` | `X-Amz-Copy-Source` header |
+| GetObject | `GET /<bucket>/<key>` | Supports `Range` and conditional headers |
 | HeadObject | `HEAD /<bucket>/<key>` | |
 | DeleteObject | `DELETE /<bucket>/<key>` | |
 | DeleteObjects | `POST /<bucket>?delete` | |

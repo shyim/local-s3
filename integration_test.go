@@ -1047,3 +1047,123 @@ func TestGetObjectRangeAndConditionalsSDK(t *testing.T) {
 	})
 	assert.Error(t, err)
 }
+
+func TestDeleteBucketSDK(t *testing.T) {
+	client := setupTestServer(t)
+	ctx := t.Context()
+
+	_, err := client.CreateBucket(ctx, &s3.CreateBucketInput{
+		Bucket: aws.String("temp-bucket"),
+	})
+	require.NoError(t, err)
+
+	_, err = client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket: aws.String("temp-bucket"),
+		Key:    aws.String("dir/file.txt"),
+		Body:   bytes.NewReader([]byte("hello")),
+	})
+	require.NoError(t, err)
+
+	// Deleting a non-empty bucket must return BucketNotEmpty (409).
+	_, err = client.DeleteBucket(ctx, &s3.DeleteBucketInput{
+		Bucket: aws.String("temp-bucket"),
+	})
+	assertAPIErrorCode(t, err, "BucketNotEmpty")
+
+	// Empty the bucket, then DeleteBucket succeeds.
+	_, err = client.DeleteObject(ctx, &s3.DeleteObjectInput{
+		Bucket: aws.String("temp-bucket"),
+		Key:    aws.String("dir/file.txt"),
+	})
+	require.NoError(t, err)
+
+	_, err = client.DeleteBucket(ctx, &s3.DeleteBucketInput{
+		Bucket: aws.String("temp-bucket"),
+	})
+	require.NoError(t, err)
+
+	// Deleting again returns NoSuchBucket.
+	_, err = client.DeleteBucket(ctx, &s3.DeleteBucketInput{
+		Bucket: aws.String("temp-bucket"),
+	})
+	assertAPIErrorCode(t, err, "NoSuchBucket")
+}
+
+func TestCopyObjectSDK(t *testing.T) {
+	client := setupTestServer(t)
+	ctx := t.Context()
+
+	for _, b := range []string{"src-bucket", "dst-bucket"} {
+		_, err := client.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String(b)})
+		require.NoError(t, err)
+	}
+
+	const srcKey = "folder/my file+1 (café).txt"
+	content := []byte("copyable payload")
+	putOut, err := client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket: aws.String("src-bucket"),
+		Key:    aws.String(srcKey),
+		Body:   bytes.NewReader(content),
+	})
+	require.NoError(t, err)
+
+	// Cross-bucket copy with URL-encoded special characters in CopySource.
+	copyOut, err := client.CopyObject(ctx, &s3.CopyObjectInput{
+		Bucket:     aws.String("dst-bucket"),
+		Key:        aws.String("copied/dest.txt"),
+		CopySource: aws.String("src-bucket/folder/my%20file%2B1%20%28caf%C3%A9%29.txt"),
+	})
+	require.NoError(t, err)
+	require.NotNil(t, copyOut.CopyObjectResult)
+	assert.Equal(t, aws.ToString(putOut.ETag), aws.ToString(copyOut.CopyObjectResult.ETag))
+
+	got, err := client.GetObject(ctx, &s3.GetObjectInput{
+		Bucket: aws.String("dst-bucket"),
+		Key:    aws.String("copied/dest.txt"),
+	})
+	require.NoError(t, err)
+	defer func() { _ = got.Body.Close() }()
+	gotBody, err := io.ReadAll(got.Body)
+	require.NoError(t, err)
+	assert.Equal(t, content, gotBody)
+
+	// Self-copy is atomic and preserves content.
+	_, err = client.CopyObject(ctx, &s3.CopyObjectInput{
+		Bucket:            aws.String("dst-bucket"),
+		Key:               aws.String("copied/dest.txt"),
+		CopySource:        aws.String("dst-bucket/copied/dest.txt"),
+		MetadataDirective: types.MetadataDirectiveReplace,
+	})
+	require.NoError(t, err)
+
+	// CopySourceIfMatch mismatch returns PreconditionFailed.
+	_, err = client.CopyObject(ctx, &s3.CopyObjectInput{
+		Bucket:            aws.String("dst-bucket"),
+		Key:               aws.String("should-not-exist.txt"),
+		CopySource:        aws.String("dst-bucket/copied/dest.txt"),
+		CopySourceIfMatch: aws.String(`"wrong-etag"`),
+	})
+	assertAPIErrorCode(t, err, "PreconditionFailed")
+
+	// Missing source object returns NoSuchKey.
+	_, err = client.CopyObject(ctx, &s3.CopyObjectInput{
+		Bucket:     aws.String("dst-bucket"),
+		Key:        aws.String("other.txt"),
+		CopySource: aws.String("src-bucket/missing.txt"),
+	})
+	assertAPIErrorCode(t, err, "NoSuchKey")
+
+	// Restricted account cannot copy from a forbidden source bucket.
+	restrictedClient := setupTestServerWithAccount(t, auth.Account{
+		Name:            "restricted",
+		AccessKeyID:     "rkey",
+		SecretAccessKey: "rsecret",
+		Buckets:         []string{"allowed-bucket"},
+	}, "allowed-bucket", "forbidden-bucket")
+	_, err = restrictedClient.CopyObject(ctx, &s3.CopyObjectInput{
+		Bucket:     aws.String("allowed-bucket"),
+		Key:        aws.String("stolen.txt"),
+		CopySource: aws.String("forbidden-bucket/secret.txt"),
+	})
+	assertAPIErrorCode(t, err, "AccessDenied")
+}

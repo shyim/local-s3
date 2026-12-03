@@ -88,6 +88,13 @@ type xmlDeleteResult struct {
 	Errors  []xmlDeleteError   `xml:"Error,omitempty"`
 }
 
+type xmlCopyObjectResult struct {
+	XMLName      xml.Name `xml:"CopyObjectResult"`
+	Xmlns        string   `xml:"xmlns,attr"`
+	ETag         string   `xml:"ETag"`
+	LastModified string   `xml:"LastModified"`
+}
+
 func writeXMLResponse(w http.ResponseWriter, status int, v any) {
 	var buf bytes.Buffer
 	buf.WriteString(xml.Header)
@@ -127,6 +134,8 @@ func mapStorageError(err error) (status int, code, message string) {
 		return http.StatusBadRequest, "InvalidArgument", "The specified key is not valid"
 	case errors.Is(err, storage.ErrBucketNotFound):
 		return http.StatusNotFound, "NoSuchBucket", "The specified bucket does not exist"
+	case errors.Is(err, storage.ErrBucketNotEmpty):
+		return http.StatusConflict, "BucketNotEmpty", "The bucket you tried to delete is not empty"
 	case errors.Is(err, storage.ErrObjectNotFound):
 		return http.StatusNotFound, "NoSuchKey", "The specified key does not exist"
 	default:

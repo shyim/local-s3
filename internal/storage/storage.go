@@ -64,6 +64,7 @@ type Store interface {
 	HeadBucket(bucket string) (*BucketInfo, error)
 	EnsureBucket(bucket string) error
 	DeleteBucket(bucket string) error
+	DeleteEmptyBucket(bucket string) error
 	ListObjects(bucket string, opts ListOptions) (*ListResult, error)
 	GetObject(bucket, key string) (io.ReadSeekCloser, *ObjectInfo, error)
 	HeadObject(bucket, key string) (*ObjectInfo, error)
@@ -148,6 +149,58 @@ func (s *Storage) DeleteBucket(bucket string) error {
 	if _, err := s.statBucket(bucket); err != nil {
 		return err
 	}
+	if err := s.root.RemoveAll(bucket); err != nil {
+		return err
+	}
+	s.etagCache.deleteBucket(bucket)
+	return nil
+}
+
+// DeleteEmptyBucket deletes bucket only if it contains no objects, returning
+// ErrBucketNotEmpty otherwise (matching S3 DeleteBucket semantics).
+func (s *Storage) DeleteEmptyBucket(bucket string) error {
+	if err := ValidateBucket(bucket); err != nil {
+		return err
+	}
+
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	bucketRoot, err := s.openBucket(bucket)
+	if err != nil {
+		return err
+	}
+
+	errHasObject := errors.New("bucket has object")
+	walkErr := fs.WalkDir(bucketRoot.FS(), ".", func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		if p == "." || d.IsDir() {
+			return nil
+		}
+		if d.Type().IsRegular() {
+			return errHasObject
+		}
+		if d.Type()&fs.ModeSymlink != 0 {
+			if _, ok := resolveSymlinkTarget(bucketRoot, p); ok {
+				return errHasObject
+			}
+		}
+		return nil
+	})
+	_ = bucketRoot.Close()
+
+	if errors.Is(walkErr, errHasObject) {
+		return ErrBucketNotEmpty
+	}
+	if walkErr != nil {
+		return walkErr
+	}
+
 	if err := s.root.RemoveAll(bucket); err != nil {
 		return err
 	}

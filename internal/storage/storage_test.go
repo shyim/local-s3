@@ -153,6 +153,18 @@ func TestBucketLifecycle(t *testing.T) {
 	assert.ErrorIs(t, store.DeleteBucket("a-first"), ErrBucketNotFound)
 	assert.ErrorIs(t, store.EnsureBucket(".uploads"), ErrInvalidBucket)
 	assert.ErrorIs(t, store.DeleteBucket("../escape"), ErrInvalidBucket)
+
+	// DeleteEmptyBucket rejects non-empty buckets and succeeds once empty.
+	_, err = store.PutObject("b-second", "nested/item.txt", strings.NewReader("v"))
+	require.NoError(t, err)
+	assert.ErrorIs(t, store.DeleteEmptyBucket("b-second"), ErrBucketNotEmpty)
+	assert.True(t, store.BucketExists("b-second"))
+
+	require.NoError(t, store.DeleteObject("b-second", "nested/item.txt"))
+	require.NoError(t, store.DeleteEmptyBucket("b-second"))
+	assert.False(t, store.BucketExists("b-second"))
+	assert.ErrorIs(t, store.DeleteEmptyBucket("b-second"), ErrBucketNotFound)
+	assert.ErrorIs(t, store.DeleteEmptyBucket(".uploads"), ErrInvalidBucket)
 }
 
 func TestObjectCRUDAndDirSafety(t *testing.T) {

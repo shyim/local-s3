@@ -14,6 +14,8 @@ var (
 	ErrInvalidKey = errors.New("invalid object key")
 	// ErrBucketNotFound is returned when the requested bucket does not exist.
 	ErrBucketNotFound = errors.New("bucket not found")
+	// ErrBucketNotEmpty is returned when attempting to delete a non-empty bucket via S3.
+	ErrBucketNotEmpty = errors.New("bucket not empty")
 	// ErrObjectNotFound is returned when the requested object does not exist.
 	ErrObjectNotFound = errors.New("object not found")
 )

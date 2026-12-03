@@ -32,8 +32,9 @@ func (f failingStore) ListBuckets() ([]storage.BucketInfo, error) { return nil, 
 func (f failingStore) HeadBucket(string) (*storage.BucketInfo, error) {
 	return nil, f.err
 }
-func (f failingStore) EnsureBucket(string) error { return f.err }
-func (f failingStore) DeleteBucket(string) error { return f.err }
+func (f failingStore) EnsureBucket(string) error      { return f.err }
+func (f failingStore) DeleteBucket(string) error      { return f.err }
+func (f failingStore) DeleteEmptyBucket(string) error { return f.err }
 func (f failingStore) ListObjects(string, storage.ListOptions) (*storage.ListResult, error) {
 	return nil, f.err
 }
@@ -90,7 +91,7 @@ func TestHandlerMethodsAndHeadErrors(t *testing.T) {
 		target string
 	}{
 		{http.MethodPost, "/"},
-		{http.MethodDelete, "/test-bucket"},
+		{http.MethodPatch, "/test-bucket"},
 		{http.MethodPost, "/test-bucket"},
 		{http.MethodPost, "/test-bucket/obj.txt"},
 	} {
@@ -138,6 +139,23 @@ func TestHandlerReadOnlyBlocksAllWrites(t *testing.T) {
 		assert.Contains(t, resp.Body.String(), "<Code>AccessDenied</Code>")
 	})
 
+	t.Run("DeleteBucket", func(t *testing.T) {
+		resp := httptest.NewRecorder()
+		h.handleDeleteBucket(resp, httptest.NewRequest(http.MethodDelete, "/test-bucket", nil), ro, "test-bucket")
+		assert.Equal(t, http.StatusForbidden, resp.Code)
+		assert.Contains(t, resp.Body.String(), "<Code>AccessDenied</Code>")
+		assert.True(t, store.BucketExists("test-bucket"))
+	})
+
+	t.Run("CopyObject", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPut, "/test-bucket/dst.txt", nil)
+		req.Header.Set("X-Amz-Copy-Source", "/test-bucket/src.txt")
+		resp := httptest.NewRecorder()
+		h.handleCopyObject(resp, req, ro, "test-bucket", "dst.txt")
+		assert.Equal(t, http.StatusForbidden, resp.Code)
+		assert.Contains(t, resp.Body.String(), "<Code>AccessDenied</Code>")
+	})
+
 	t.Run("DeleteObjects", func(t *testing.T) {
 		resp := httptest.NewRecorder()
 		h.handleDeleteObjects(resp, httptest.NewRequest(http.MethodPost, "/test-bucket?delete", strings.NewReader(`<Delete><Object><Key>a.txt</Key></Object></Delete>`)), ro, "test-bucket")
@@ -159,6 +177,7 @@ func TestHandlerInternalErrors(t *testing.T) {
 		{http.MethodGet, "/test-bucket?list-type=2", ""},
 		{http.MethodHead, "/test-bucket", ""},
 		{http.MethodPut, "/test-bucket", ""},
+		{http.MethodDelete, "/test-bucket", ""},
 		{http.MethodGet, "/test-bucket/a.txt", ""},
 		{http.MethodHead, "/test-bucket/a.txt", ""},
 		{http.MethodPut, "/test-bucket/a.txt", "hello"},
@@ -210,4 +229,48 @@ func TestParseDeleteObjectsRequest(t *testing.T) {
 		_, _, err := parseDeleteObjectsRequest(strings.NewReader(body))
 		assert.ErrorIs(t, err, errTooManyObjects)
 	})
+}
+
+func TestParseCopySourceAndHandlerCopyErrors(t *testing.T) {
+	b, k, ok := parseCopySource("/src-bucket/dir/my%20file%3F1.txt?versionId=null")
+	require.True(t, ok)
+	assert.Equal(t, "src-bucket", b)
+	assert.Equal(t, "dir/my file?1.txt", k)
+
+	b, k, ok = parseCopySource("src-bucket/simple.txt")
+	require.True(t, ok)
+	assert.Equal(t, "src-bucket", b)
+	assert.Equal(t, "simple.txt", k)
+
+	for _, invalid := range []string{"", "/", "only-bucket", "/only-bucket/", "/%ZZ/key", "/bucket/%ZZ"} {
+		_, _, ok := parseCopySource(invalid)
+		assert.False(t, ok, "raw=%q", invalid)
+	}
+
+	store := newTestStore(t)
+	require.NoError(t, store.EnsureBucket("allowed"))
+	require.NoError(t, store.EnsureBucket("secret"))
+	_, err := store.PutObject("secret", "data.txt", strings.NewReader("classified"))
+	require.NoError(t, err)
+
+	h := NewHandler(store, nil)
+
+	// Invalid copy source header returns 400 InvalidArgument.
+	badReq := httptest.NewRequest(http.MethodPut, "/allowed/out.txt", nil)
+	badReq.Header.Set("X-Amz-Copy-Source", "missing-key")
+	badResp := httptest.NewRecorder()
+	h.ServeHTTP(badResp, badReq)
+	assert.Equal(t, http.StatusBadRequest, badResp.Code)
+	assert.Contains(t, badResp.Body.String(), "<Code>InvalidArgument</Code>")
+
+	// Bucket-restricted account cannot copy FROM a forbidden source bucket.
+	restricted := &auth.Account{Name: "r", Buckets: []string{"allowed"}}
+	copyReq := httptest.NewRequest(http.MethodPut, "/allowed/stolen.txt", nil)
+	copyReq.Header.Set("X-Amz-Copy-Source", "/secret/data.txt")
+	copyResp := httptest.NewRecorder()
+	h.handleCopyObject(copyResp, copyReq, restricted, "allowed", "stolen.txt")
+	assert.Equal(t, http.StatusForbidden, copyResp.Code)
+	assert.Contains(t, copyResp.Body.String(), "<Code>AccessDenied</Code>")
+	_, err = store.HeadObject("allowed", "stolen.txt")
+	assert.ErrorIs(t, err, storage.ErrObjectNotFound)
 }

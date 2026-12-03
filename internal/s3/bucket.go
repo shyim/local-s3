@@ -179,3 +179,15 @@ func (h *Handler) handleCreateBucket(w http.ResponseWriter, r *http.Request, acc
 	w.Header().Set("Location", "/"+bucket)
 	w.WriteHeader(http.StatusOK)
 }
+
+func (h *Handler) handleDeleteBucket(w http.ResponseWriter, r *http.Request, account *auth.Account, bucket string) {
+	if !requireWrite(w, r, account) {
+		return
+	}
+
+	if err := h.store.DeleteEmptyBucket(bucket); err != nil {
+		writeStorageError(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}

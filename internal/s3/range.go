@@ -38,6 +38,34 @@ func evalPreconditions(r *http.Request, info *storage.ObjectInfo) int {
 	return 0
 }
 
+// evalCopyPreconditions evaluates X-Amz-Copy-Source-If-* headers against srcInfo.
+// It returns true if the copy should proceed, or false to respond with 412 PreconditionFailed.
+func evalCopyPreconditions(r *http.Request, srcInfo *storage.ObjectInfo) bool {
+	modTime := srcInfo.LastModified.UTC().Truncate(time.Second)
+
+	if im := strings.TrimSpace(r.Header.Get("X-Amz-Copy-Source-If-Match")); im != "" {
+		if !matchETagHeader(im, srcInfo.ETag, false) {
+			return false
+		}
+	} else if ius := strings.TrimSpace(r.Header.Get("X-Amz-Copy-Source-If-Unmodified-Since")); ius != "" {
+		if t, err := http.ParseTime(ius); err == nil && modTime.After(t) {
+			return false
+		}
+	}
+
+	if inm := strings.TrimSpace(r.Header.Get("X-Amz-Copy-Source-If-None-Match")); inm != "" {
+		if matchETagHeader(inm, srcInfo.ETag, true) {
+			return false
+		}
+	} else if ims := strings.TrimSpace(r.Header.Get("X-Amz-Copy-Source-If-Modified-Since")); ims != "" {
+		if t, err := http.ParseTime(ims); err == nil && !modTime.After(t) {
+			return false
+		}
+	}
+
+	return true
+}
+
 // checkIfRange reports whether a Range header should be honored given an optional If-Range header.
 func checkIfRange(r *http.Request, info *storage.ObjectInfo) bool {
 	ir := strings.TrimSpace(r.Header.Get("If-Range"))

@@ -7,8 +7,10 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/shyim/local-s3/internal/auth"
 	"github.com/shyim/local-s3/internal/storage"
@@ -130,6 +132,79 @@ func (h *Handler) handlePutObject(w http.ResponseWriter, r *http.Request, accoun
 	}
 	w.Header().Set("ETag", fmt.Sprintf("\"%s\"", info.ETag))
 	w.WriteHeader(http.StatusOK)
+}
+
+func (h *Handler) handleCopyObject(w http.ResponseWriter, r *http.Request, account *auth.Account, dstBucket, dstKey string) {
+	if !requireWrite(w, r, account) {
+		return
+	}
+
+	srcBucket, srcKey, ok := parseCopySource(r.Header.Get("X-Amz-Copy-Source"))
+	if !ok {
+		writeError(w, r, http.StatusBadRequest, "InvalidArgument", "Invalid copy source")
+		return
+	}
+
+	if account != nil && !account.CanAccessBucket(srcBucket) {
+		writeError(w, r, http.StatusForbidden, "AccessDenied", "Access Denied")
+		return
+	}
+
+	if _, err := h.store.HeadBucket(dstBucket); err != nil {
+		writeStorageError(w, r, err)
+		return
+	}
+	if err := storage.ValidateKey(dstKey); err != nil {
+		writeStorageError(w, r, err)
+		return
+	}
+
+	srcReader, srcInfo, err := h.store.GetObject(srcBucket, srcKey)
+	if err != nil {
+		writeStorageError(w, r, err)
+		return
+	}
+	defer func() { _ = srcReader.Close() }()
+
+	if !evalCopyPreconditions(r, srcInfo) {
+		writeError(w, r, http.StatusPreconditionFailed, "PreconditionFailed", "At least one of the pre-conditions you specified did not hold")
+		return
+	}
+
+	dstInfo, err := h.store.PutObject(dstBucket, dstKey, srcReader)
+	if err != nil {
+		writeStorageError(w, r, err)
+		return
+	}
+
+	writeXMLResponse(w, http.StatusOK, xmlCopyObjectResult{
+		Xmlns:        s3XMLNS,
+		ETag:         fmt.Sprintf("\"%s\"", dstInfo.ETag),
+		LastModified: dstInfo.LastModified.UTC().Format(time.RFC3339),
+	})
+}
+
+func parseCopySource(raw string) (bucket, key string, ok bool) {
+	raw = strings.TrimSpace(raw)
+	// Strip optional query string (e.g. ?versionId=...) before unescaping so
+	// percent-encoded '?' (%3F) inside object keys is preserved.
+	raw, _, _ = strings.Cut(raw, "?")
+	raw = strings.TrimPrefix(raw, "/")
+
+	rawBucket, rawKey, found := strings.Cut(raw, "/")
+	if !found || rawBucket == "" || rawKey == "" {
+		return "", "", false
+	}
+
+	bucket, err := url.PathUnescape(rawBucket)
+	if err != nil || bucket == "" {
+		return "", "", false
+	}
+	key, err = url.PathUnescape(rawKey)
+	if err != nil || key == "" {
+		return "", "", false
+	}
+	return bucket, key, true
 }
 
 func (h *Handler) handleDeleteObject(w http.ResponseWriter, r *http.Request, account *auth.Account, bucket, key string) {

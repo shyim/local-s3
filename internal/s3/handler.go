@@ -70,6 +70,8 @@ func (h *Handler) serveBucket(w http.ResponseWriter, r *http.Request, account *a
 		h.handleHeadBucket(w, r, bucket)
 	case http.MethodPut:
 		h.handleCreateBucket(w, r, account, bucket)
+	case http.MethodDelete:
+		h.handleDeleteBucket(w, r, account, bucket)
 	case http.MethodPost:
 		if r.URL.Query().Has("delete") {
 			h.handleDeleteObjects(w, r, account, bucket)
@@ -86,6 +88,10 @@ func (h *Handler) serveObject(w http.ResponseWriter, r *http.Request, account *a
 	case http.MethodGet:
 		h.handleGetObject(w, r, bucket, key)
 	case http.MethodPut:
+		if r.Header.Get("X-Amz-Copy-Source") != "" {
+			h.handleCopyObject(w, r, account, bucket, key)
+			return
+		}
 		h.handlePutObject(w, r, account, bucket, key)
 	case http.MethodDelete:
 		h.handleDeleteObject(w, r, account, bucket, key)
