@@ -1,15 +1,22 @@
 package ui
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 
+	"github.com/a-h/templ"
 	"github.com/shyim/local-s3/internal/auth"
 	"github.com/shyim/local-s3/internal/static"
 	"github.com/shyim/local-s3/internal/storage"
 )
+
+const maxUploadMemory = 32 << 20 // 32 MiB
 
 func Register(mux *http.ServeMux, store storage.Store, accounts []auth.Account) {
 	h := &uiHandler{store: store, accounts: accounts}
@@ -17,6 +24,7 @@ func Register(mux *http.ServeMux, store storage.Store, accounts []auth.Account) 
 	mux.HandleFunc("GET /_ui", h.handleIndex)
 	mux.HandleFunc("GET /_ui/bucket/{bucket}", h.handleBucket)
 	mux.HandleFunc("GET /_ui/bucket/{bucket}/browse/{path...}", h.handleBrowse)
+	mux.HandleFunc("GET /_ui/bucket/{bucket}/object/{key...}", h.handleDownload)
 	mux.HandleFunc("POST /_ui/bucket/{bucket}/upload", h.handleUpload)
 	mux.HandleFunc("POST /_ui/bucket/{bucket}/delete", h.handleDelete)
 	mux.HandleFunc("POST /_ui/bucket/{bucket}/create-folder", h.handleCreateFolder)
@@ -37,8 +45,7 @@ func (h *uiHandler) handleIndex(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	component := indexPage(buckets, h.accounts)
-	component.Render(r.Context(), w)
+	renderComponent(w, r, indexPage(buckets, h.accounts))
 }
 
 func (h *uiHandler) handleBucket(w http.ResponseWriter, r *http.Request) {
@@ -70,39 +77,69 @@ func (h *uiHandler) renderBrowse(w http.ResponseWriter, r *http.Request, bucket,
 		return
 	}
 
-	component := browsePage(bucket, prefix, result.Objects, result.CommonPrefixes)
-	component.Render(r.Context(), w)
+	renderComponent(w, r, browsePage(bucket, prefix, result.Objects, result.CommonPrefixes))
+}
+
+func (h *uiHandler) handleDownload(w http.ResponseWriter, r *http.Request) {
+	bucket := r.PathValue("bucket")
+	key := r.PathValue("key")
+
+	reader, info, err := h.store.GetObject(bucket, key)
+	if err != nil {
+		writeStorageError(w, err)
+		return
+	}
+	defer func() { _ = reader.Close() }()
+
+	w.Header().Set("Content-Type", info.ContentType)
+	w.Header().Set("Content-Length", strconv.FormatInt(info.Size, 10))
+	w.Header().Set("ETag", fmt.Sprintf("\"%s\"", info.ETag))
+	w.Header().Set("Last-Modified", info.LastModified.UTC().Format(http.TimeFormat))
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+
+	if _, err := io.Copy(w, reader); err != nil {
+		slog.Error("failed to stream UI object download", "bucket", bucket, "key", key, "error", err)
+	}
 }
 
 func (h *uiHandler) handleUpload(w http.ResponseWriter, r *http.Request) {
 	bucket := r.PathValue("bucket")
 
-	if err := r.ParseMultipartForm(32 << 20); err != nil {
+	if err := r.ParseMultipartForm(maxUploadMemory); err != nil {
 		http.Error(w, "Failed to parse form", http.StatusBadRequest)
 		return
 	}
+	if r.MultipartForm != nil {
+		defer func() { _ = r.MultipartForm.RemoveAll() }()
+	}
 
-	prefix := r.FormValue("prefix")
+	prefix, ok := normalizePrefix(r.FormValue("prefix"))
+	if !ok {
+		http.Error(w, "Invalid prefix", http.StatusBadRequest)
+		return
+	}
+
 	file, header, err := r.FormFile("file")
 	if err != nil {
 		http.Error(w, "Failed to get file", http.StatusBadRequest)
 		return
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 
-	key := prefix + header.Filename
+	filename := header.Filename
+	if !isSingleSegment(filename) {
+		http.Error(w, "Invalid filename", http.StatusBadRequest)
+		return
+	}
 
-	_, err = h.store.PutObject(bucket, key, file)
-	if err != nil {
+	key := prefix + filename
+	if _, err := h.store.PutObject(bucket, key, file); err != nil {
 		writeStorageError(w, err)
 		return
 	}
 
-	redirectURL := fmt.Sprintf("/_ui/bucket/%s", bucket)
-	if prefix != "" {
-		redirectURL = fmt.Sprintf("/_ui/bucket/%s/browse/%s", bucket, strings.TrimSuffix(prefix, "/"))
-	}
-	http.Redirect(w, r, redirectURL, http.StatusSeeOther)
+	http.Redirect(w, r, browseURL(bucket, prefix), http.StatusSeeOther)
 }
 
 func (h *uiHandler) handleDelete(w http.ResponseWriter, r *http.Request) {
@@ -119,39 +156,34 @@ func (h *uiHandler) handleDelete(w http.ResponseWriter, r *http.Request) {
 		prefix = key[:idx]
 	}
 
-	redirectURL := fmt.Sprintf("/_ui/bucket/%s", bucket)
-	if prefix != "" {
-		redirectURL = fmt.Sprintf("/_ui/bucket/%s/browse/%s", bucket, prefix)
-	}
-	http.Redirect(w, r, redirectURL, http.StatusSeeOther)
+	http.Redirect(w, r, browseURL(bucket, prefix), http.StatusSeeOther)
 }
 
 func (h *uiHandler) handleCreateFolder(w http.ResponseWriter, r *http.Request) {
 	bucket := r.PathValue("bucket")
-	prefix := r.FormValue("prefix")
-	folderName := r.FormValue("folder")
+	prefix, ok := normalizePrefix(r.FormValue("prefix"))
+	if !ok {
+		http.Error(w, "Invalid prefix", http.StatusBadRequest)
+		return
+	}
 
-	if folderName == "" {
-		http.Error(w, "Folder name required", http.StatusBadRequest)
+	folderName := strings.TrimSpace(r.FormValue("folder"))
+	if !isSingleSegment(folderName) {
+		http.Error(w, "Invalid folder name", http.StatusBadRequest)
 		return
 	}
 
 	key := prefix + folderName + "/.keep"
-	_, err := h.store.PutObject(bucket, key, strings.NewReader(""))
-	if err != nil {
+	if _, err := h.store.PutObject(bucket, key, strings.NewReader("")); err != nil {
 		writeStorageError(w, err)
 		return
 	}
 
-	redirectURL := fmt.Sprintf("/_ui/bucket/%s", bucket)
-	if prefix != "" {
-		redirectURL = fmt.Sprintf("/_ui/bucket/%s/browse/%s", bucket, strings.TrimSuffix(prefix, "/"))
-	}
-	http.Redirect(w, r, redirectURL, http.StatusSeeOther)
+	http.Redirect(w, r, browseURL(bucket, prefix), http.StatusSeeOther)
 }
 
 func (h *uiHandler) handleCreateBucket(w http.ResponseWriter, r *http.Request) {
-	name := r.FormValue("name")
+	name := strings.TrimSpace(r.FormValue("name"))
 	if name == "" {
 		http.Error(w, "Bucket name required", http.StatusBadRequest)
 		return
@@ -176,6 +208,19 @@ func (h *uiHandler) handleDeleteBucket(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/_ui", http.StatusSeeOther)
 }
 
+func renderComponent(w http.ResponseWriter, r *http.Request, c templ.Component) {
+	var buf bytes.Buffer
+	if err := c.Render(r.Context(), &buf); err != nil {
+		slog.Error("failed to render UI template", "path", r.URL.Path, "error", err)
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if _, err := w.Write(buf.Bytes()); err != nil {
+		slog.Error("failed to write UI response", "path", r.URL.Path, "error", err)
+	}
+}
+
 func writeStorageError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, storage.ErrInvalidBucket), errors.Is(err, storage.ErrInvalidKey):
@@ -185,4 +230,21 @@ func writeStorageError(w http.ResponseWriter, err error) {
 	default:
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 	}
+}
+
+// normalizePrefix validates an optional folder prefix from form input and
+// ensures a non-empty prefix ends with a single trailing slash.
+func normalizePrefix(prefix string) (string, bool) {
+	if prefix == "" {
+		return "", true
+	}
+	trimmed := strings.TrimSuffix(prefix, "/")
+	if err := storage.ValidateKey(trimmed); err != nil {
+		return "", false
+	}
+	return trimmed + "/", true
+}
+
+func isSingleSegment(name string) bool {
+	return name != "" && name != "." && name != ".." && !strings.ContainsAny(name, "/\\\x00")
 }

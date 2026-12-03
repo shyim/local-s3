@@ -1,7 +1,6 @@
 package ui
 
 import (
-	"fmt"
 	"strings"
 
 	"github.com/shyim/local-s3/internal/auth"
@@ -73,7 +72,7 @@ templ indexPage(buckets []storage.BucketInfo, accounts []auth.Account) {
 						for _, b := range buckets {
 							<tr class="hover:bg-gray-50">
 								<td class="px-6 py-4">
-									<a href={ templ.URL(fmt.Sprintf("/_ui/bucket/%s", b.Name)) } class="text-blue-600 hover:text-blue-800 font-medium flex items-center gap-2">
+									<a href={ templ.URL(bucketURL(b.Name)) } class="text-blue-600 hover:text-blue-800 font-medium flex items-center gap-2">
 										<svg class="w-5 h-5 text-yellow-500" fill="currentColor" viewBox="0 0 20 20">
 											<path d="M2 6a2 2 0 012-2h5l2 2h5a2 2 0 012 2v6a2 2 0 01-2 2H4a2 2 0 01-2-2V6z"></path>
 										</svg>
@@ -84,7 +83,7 @@ templ indexPage(buckets []storage.BucketInfo, accounts []auth.Account) {
 									{ b.CreationDate.Format("2006-01-02 15:04:05") }
 								</td>
 								<td class="px-6 py-4 text-right">
-									<form method="POST" action={ templ.URL(fmt.Sprintf("/_ui/bucket/%s/delete-bucket", b.Name)) } class="inline" onsubmit="return confirm('Delete this bucket and all its contents?')">
+									<form method="POST" action={ templ.URL(bucketURL(b.Name) + "/delete-bucket") } class="inline" onsubmit="return confirm('Delete this bucket and all its contents?')">
 										<button type="submit" class="text-red-600 hover:text-red-800 text-sm">Delete</button>
 									</form>
 								</td>
@@ -207,7 +206,7 @@ templ browsePage(bucket string, prefix string, objects []storage.ObjectInfo, com
 						for _, cp := range commonPrefixes {
 							<tr class="hover:bg-gray-50">
 								<td class="px-6 py-3">
-									<a href={ templ.URL(fmt.Sprintf("/_ui/bucket/%s/browse/%s", bucket, strings.TrimSuffix(cp, "/"))) } class="text-blue-600 hover:text-blue-800 font-medium flex items-center gap-2">
+									<a href={ templ.URL(browseURL(bucket, cp)) } class="text-blue-600 hover:text-blue-800 font-medium flex items-center gap-2">
 										<svg class="w-5 h-5 text-yellow-500" fill="currentColor" viewBox="0 0 20 20">
 											<path d="M2 6a2 2 0 012-2h5l2 2h5a2 2 0 012 2v6a2 2 0 01-2 2H4a2 2 0 01-2-2V6z"></path>
 										</svg>
@@ -222,7 +221,7 @@ templ browsePage(bucket string, prefix string, objects []storage.ObjectInfo, com
 						for _, obj := range objects {
 							<tr class="hover:bg-gray-50">
 								<td class="px-6 py-3">
-									<a href={ templ.URL(fmt.Sprintf("/%s/%s", bucket, obj.Key)) } target="_blank" class="text-gray-900 hover:text-blue-600 flex items-center gap-2">
+									<a href={ templ.URL(objectURL(bucket, obj.Key)) } target="_blank" class="text-gray-900 hover:text-blue-600 flex items-center gap-2">
 										<svg class="w-5 h-5 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
 											<path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M7 21h10a2 2 0 002-2V9.414a1 1 0 00-.293-.707l-5.414-5.414A1 1 0 0012.586 3H7a2 2 0 00-2 2v14a2 2 0 002 2z"></path>
 										</svg>
@@ -232,7 +231,7 @@ templ browsePage(bucket string, prefix string, objects []storage.ObjectInfo, com
 								<td class="px-6 py-3 text-sm text-gray-500">{ formatSize(obj.Size) }</td>
 								<td class="px-6 py-3 text-sm text-gray-500">{ obj.LastModified.Format("2006-01-02 15:04:05") }</td>
 								<td class="px-6 py-3 text-right">
-									<form method="POST" action={ templ.URL(fmt.Sprintf("/_ui/bucket/%s/delete", bucket)) } class="inline" onsubmit="return confirm('Delete this object?')">
+									<form method="POST" action={ templ.URL(bucketURL(bucket) + "/delete") } class="inline" onsubmit="return confirm('Delete this object?')">
 										<input type="hidden" name="key" value={ obj.Key }/>
 										<button type="submit" class="text-red-600 hover:text-red-800 text-sm">Delete</button>
 									</form>
@@ -249,7 +248,7 @@ templ browsePage(bucket string, prefix string, objects []storage.ObjectInfo, com
 				<div class="px-6 py-4 border-b border-gray-200">
 					<h3 class="text-lg font-semibold text-gray-900">Upload File</h3>
 				</div>
-				<form method="POST" action={ templ.URL(fmt.Sprintf("/_ui/bucket/%s/upload", bucket)) } enctype="multipart/form-data">
+				<form method="POST" action={ templ.URL(bucketURL(bucket) + "/upload") } enctype="multipart/form-data">
 					<div class="px-6 py-4">
 						<input type="hidden" name="prefix" value={ prefix }/>
 						<input type="file" name="file" required class="block w-full text-sm text-gray-500 file:mr-4 file:py-2 file:px-4 file:rounded-lg file:border-0 file:text-sm file:font-medium file:bg-blue-50 file:text-blue-700 hover:file:bg-blue-100"/>
@@ -267,7 +266,7 @@ templ browsePage(bucket string, prefix string, objects []storage.ObjectInfo, com
 				<div class="px-6 py-4 border-b border-gray-200">
 					<h3 class="text-lg font-semibold text-gray-900">Create Folder</h3>
 				</div>
-				<form method="POST" action={ templ.URL(fmt.Sprintf("/_ui/bucket/%s/create-folder", bucket)) }>
+				<form method="POST" action={ templ.URL(bucketURL(bucket) + "/create-folder") }>
 					<div class="px-6 py-4">
 						<input type="hidden" name="prefix" value={ prefix }/>
 						<label for="folder" class="block text-sm font-medium text-gray-700 mb-1">Folder Name</label>
@@ -292,7 +291,7 @@ templ breadcrumbs(bucket string, prefix string) {
 		if prefix == "" {
 			<span class="font-medium text-gray-900">{ bucket }</span>
 		} else {
-			<a href={ templ.URL(fmt.Sprintf("/_ui/bucket/%s", bucket)) } class="hover:text-blue-600">{ bucket }</a>
+			<a href={ templ.URL(bucketURL(bucket)) } class="hover:text-blue-600">{ bucket }</a>
 			for _, crumb := range buildCrumbs(prefix) {
 				<svg class="w-4 h-4 mx-1 text-gray-400" fill="currentColor" viewBox="0 0 20 20">
 					<path fill-rule="evenodd" d="M7.293 14.707a1 1 0 010-1.414L10.586 10 7.293 6.707a1 1 0 011.414-1.414l4 4a1 1 0 010 1.414l-4 4a1 1 0 01-1.414 0z" clip-rule="evenodd"></path>
@@ -300,7 +299,7 @@ templ breadcrumbs(bucket string, prefix string) {
 				if crumb.IsLast {
 					<span class="font-medium text-gray-900">{ crumb.Name }</span>
 				} else {
-					<a href={ templ.URL(fmt.Sprintf("/_ui/bucket/%s/browse/%s", bucket, strings.TrimSuffix(crumb.Path, "/"))) } class="hover:text-blue-600">{ crumb.Name }</a>
+					<a href={ templ.URL(browseURL(bucket, crumb.Path)) } class="hover:text-blue-600">{ crumb.Name }</a>
 				}
 			}
 		}

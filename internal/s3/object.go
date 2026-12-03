@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"net/http"
 	"strconv"
 
@@ -32,7 +32,7 @@ func (h *Handler) handleGetObject(w http.ResponseWriter, r *http.Request, bucket
 	w.WriteHeader(http.StatusOK)
 
 	if _, err := io.Copy(w, reader); err != nil {
-		log.Printf("Error streaming object %s/%s: %v", bucket, key, err)
+		slog.Error("failed to stream object", "bucket", bucket, "key", key, "error", err)
 	}
 }
 
@@ -74,7 +74,7 @@ func (h *Handler) handlePutObject(w http.ResponseWriter, r *http.Request, accoun
 			errors.Is(err, storage.ErrBucketNotFound):
 			writeStorageError(w, r, err)
 		default:
-			log.Printf("Error storing object %s/%s: %v", bucket, key, err)
+			slog.Error("failed to store object", "bucket", bucket, "key", key, "error", err)
 			writeError(w, r, http.StatusInternalServerError, "InternalError", err.Error())
 		}
 		return

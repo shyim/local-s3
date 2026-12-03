@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"encoding/xml"
 	"errors"
-	"log"
+	"log/slog"
 	"net/http"
 
 	"github.com/shyim/local-s3/internal/storage"
@@ -89,7 +89,7 @@ func writeXMLResponse(w http.ResponseWriter, status int, v any) {
 	enc := xml.NewEncoder(&buf)
 	enc.Indent("", "  ")
 	if err := enc.Encode(v); err != nil {
-		log.Printf("Error encoding XML response: %v", err)
+		slog.Error("failed to encode XML response", "error", err)
 		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 		return
 	}
@@ -97,7 +97,7 @@ func writeXMLResponse(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/xml")
 	w.WriteHeader(status)
 	if _, err := w.Write(buf.Bytes()); err != nil {
-		log.Printf("Error writing XML response: %v", err)
+		slog.Error("failed to write XML response", "error", err)
 	}
 }
 

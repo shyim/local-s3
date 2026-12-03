@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"net/url"
 	"strings"
 )
 
@@ -12,15 +13,17 @@ type Crumb struct {
 }
 
 func buildCrumbs(prefix string) []Crumb {
-	prefix = strings.TrimSuffix(prefix, "/")
+	prefix = strings.Trim(prefix, "/")
+	if prefix == "" {
+		return nil
+	}
 	parts := strings.Split(prefix, "/")
 
-	var crumbs []Crumb
+	crumbs := make([]Crumb, 0, len(parts))
 	for i, part := range parts {
-		path := strings.Join(parts[:i+1], "/") + "/"
 		crumbs = append(crumbs, Crumb{
 			Name:   part,
-			Path:   path,
+			Path:   strings.Join(parts[:i+1], "/") + "/",
 			IsLast: i == len(parts)-1,
 		})
 	}
@@ -51,4 +54,28 @@ func formatSize(size int64) string {
 		return fmt.Sprintf("%d B", size)
 	}
 	return fmt.Sprintf("%.1f %s", fSize, units[unitIdx])
+}
+
+func escapePathSegments(p string) string {
+	parts := strings.Split(p, "/")
+	for i, seg := range parts {
+		parts[i] = url.PathEscape(seg)
+	}
+	return strings.Join(parts, "/")
+}
+
+func bucketURL(bucket string) string {
+	return "/_ui/bucket/" + url.PathEscape(bucket)
+}
+
+func browseURL(bucket, prefix string) string {
+	prefix = strings.Trim(prefix, "/")
+	if prefix == "" {
+		return bucketURL(bucket)
+	}
+	return bucketURL(bucket) + "/browse/" + escapePathSegments(prefix)
+}
+
+func objectURL(bucket, key string) string {
+	return bucketURL(bucket) + "/object/" + escapePathSegments(key)
 }
