@@ -211,3 +211,55 @@ func TestIsAWSChunkedRequest(t *testing.T) {
 	req.Header.Set("X-Amz-Decoded-Content-Length", "3")
 	assert.True(t, isAWSChunkedRequest(req))
 }
+
+func TestPayloadReaderSelectiveHasherAllocation(t *testing.T) {
+	t.Run("plain upload without checksum allocates no hashers or bufio reader", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPut, "/bucket/key", strings.NewReader("plain"))
+		p := newPayloadReader(req)
+		assert.Nil(t, p.br)
+		assert.Empty(t, p.hashes)
+	})
+
+	t.Run("plain upload with checksum header allocates only that hasher", func(t *testing.T) {
+		content := "hello"
+		sum := sha256.Sum256([]byte(content))
+		req := httptest.NewRequest(http.MethodPut, "/bucket/key", strings.NewReader(content))
+		req.Header.Set("X-Amz-Checksum-Sha256", base64.StdEncoding.EncodeToString(sum[:]))
+
+		p := newPayloadReader(req)
+		assert.Nil(t, p.br)
+		assert.Len(t, p.hashes, 1)
+		assert.Contains(t, p.hashes, "sha256")
+	})
+
+	t.Run("chunked upload with X-Amz-Trailer allocates only declared hasher", func(t *testing.T) {
+		content := "hi\n"
+		body := awsChunkedBody([]string{content}, "x-amz-checksum-crc64nvme:"+crc64NVMeBase64(t, content))
+		req := newChunkedRequest(body, "3")
+		req.Header.Set("X-Amz-Trailer", "x-amz-checksum-crc64nvme")
+
+		p := newPayloadReader(req)
+		assert.NotNil(t, p.br)
+		assert.Len(t, p.hashes, 1)
+		assert.Contains(t, p.hashes, "crc64nvme")
+
+		got, err := io.ReadAll(p)
+		require.NoError(t, err)
+		assert.Equal(t, content, string(got))
+	})
+
+	t.Run("chunked upload rejects undeclared checksum trailer when X-Amz-Trailer is set", func(t *testing.T) {
+		content := "hi\n"
+		sum := sha256.Sum256([]byte(content))
+		trailers := "x-amz-checksum-crc64nvme:" + crc64NVMeBase64(t, content) + "\r\n" +
+			"x-amz-checksum-sha256:" + base64.StdEncoding.EncodeToString(sum[:])
+		body := awsChunkedBody([]string{content}, trailers)
+		req := newChunkedRequest(body, "3")
+		req.Header.Set("X-Amz-Trailer", "x-amz-checksum-crc64nvme")
+
+		p := newPayloadReader(req)
+		_, err := io.ReadAll(p)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrBadDigest)
+	})
+}

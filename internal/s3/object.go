@@ -1,0 +1,194 @@
+package s3
+
+import (
+	"encoding/xml"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"strconv"
+
+	"github.com/shyim/local-s3/internal/auth"
+	"github.com/shyim/local-s3/internal/storage"
+)
+
+const maxDeleteObjects = 1000
+
+var (
+	errMalformedXML   = errors.New("malformed XML")
+	errTooManyObjects = errors.New("too many objects")
+)
+
+func (h *Handler) handleGetObject(w http.ResponseWriter, r *http.Request, bucket, key string) {
+	reader, info, err := h.store.GetObject(bucket, key)
+	if err != nil {
+		writeStorageError(w, r, err)
+		return
+	}
+	defer func() { _ = reader.Close() }()
+
+	writeObjectHeaders(w, info)
+	w.WriteHeader(http.StatusOK)
+
+	if _, err := io.Copy(w, reader); err != nil {
+		log.Printf("Error streaming object %s/%s: %v", bucket, key, err)
+	}
+}
+
+func (h *Handler) handleHeadObject(w http.ResponseWriter, r *http.Request, bucket, key string) {
+	info, err := h.store.HeadObject(bucket, key)
+	if err != nil {
+		writeStorageError(w, r, err)
+		return
+	}
+
+	writeObjectHeaders(w, info)
+	w.WriteHeader(http.StatusOK)
+}
+
+func writeObjectHeaders(w http.ResponseWriter, info *storage.ObjectInfo) {
+	w.Header().Set("Content-Type", info.ContentType)
+	w.Header().Set("Content-Length", strconv.FormatInt(info.Size, 10))
+	w.Header().Set("ETag", fmt.Sprintf("\"%s\"", info.ETag))
+	w.Header().Set("Last-Modified", info.LastModified.UTC().Format(http.TimeFormat))
+}
+
+func (h *Handler) handlePutObject(w http.ResponseWriter, r *http.Request, account *auth.Account, bucket, key string) {
+	if !requireWrite(w, r, account) {
+		return
+	}
+
+	// Decode aws-chunked bodies (used by the AWS CLI and SDKs when sending
+	// checksums) and validate any declared checksums before storing.
+	body := newPayloadReader(r)
+	info, err := h.store.PutObject(bucket, key, body)
+	if err != nil {
+		switch {
+		case errors.Is(err, ErrBadDigest):
+			writeError(w, r, http.StatusBadRequest, "BadDigest", err.Error())
+		case errors.Is(err, ErrIncompleteBody):
+			writeError(w, r, http.StatusBadRequest, "IncompleteBody", err.Error())
+		case errors.Is(err, storage.ErrInvalidBucket),
+			errors.Is(err, storage.ErrInvalidKey),
+			errors.Is(err, storage.ErrBucketNotFound):
+			writeStorageError(w, r, err)
+		default:
+			log.Printf("Error storing object %s/%s: %v", bucket, key, err)
+			writeError(w, r, http.StatusInternalServerError, "InternalError", err.Error())
+		}
+		return
+	}
+
+	if algo, sum := body.ChecksumHeader(); algo != "" {
+		w.Header().Set("X-Amz-Checksum-"+algo, sum)
+	}
+	w.Header().Set("ETag", fmt.Sprintf("\"%s\"", info.ETag))
+	w.WriteHeader(http.StatusOK)
+}
+
+func (h *Handler) handleDeleteObject(w http.ResponseWriter, r *http.Request, account *auth.Account, bucket, key string) {
+	if !requireWrite(w, r, account) {
+		return
+	}
+
+	if err := h.store.DeleteObject(bucket, key); err != nil {
+		writeStorageError(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *Handler) handleDeleteObjects(w http.ResponseWriter, r *http.Request, account *auth.Account, bucket string) {
+	if !requireWrite(w, r, account) {
+		return
+	}
+
+	if _, err := h.store.HeadBucket(bucket); err != nil {
+		writeStorageError(w, r, err)
+		return
+	}
+
+	keys, quiet, err := parseDeleteObjectsRequest(r.Body)
+	if err != nil {
+		if errors.Is(err, errTooManyObjects) {
+			writeError(w, r, http.StatusBadRequest, "InvalidRequest", "You can't delete more than 1000 objects in a single request")
+			return
+		}
+		writeError(w, r, http.StatusBadRequest, "MalformedXML", "The XML you provided was not well-formed or did not validate against our published schema")
+		return
+	}
+
+	resp := xmlDeleteResult{Xmlns: s3XMLNS}
+	for _, key := range keys {
+		if err := h.store.DeleteObject(bucket, key); err != nil {
+			code, msg := "InternalError", err.Error()
+			if errors.Is(err, storage.ErrInvalidKey) {
+				code, msg = "InvalidArgument", "The object key is not valid"
+			}
+			resp.Errors = append(resp.Errors, xmlDeleteError{Key: key, Code: code, Message: msg})
+		} else if !quiet {
+			resp.Deleted = append(resp.Deleted, xmlDeletedObject{Key: key})
+		}
+	}
+
+	writeXMLResponse(w, http.StatusOK, resp)
+}
+
+func parseDeleteObjectsRequest(r io.Reader) (keys []string, quiet bool, err error) {
+	type deleteObject struct {
+		Key string `xml:"Key"`
+	}
+
+	decoder := xml.NewDecoder(r)
+	var root xml.StartElement
+	for {
+		token, err := decoder.Token()
+		if err != nil {
+			return nil, false, errMalformedXML
+		}
+		if start, ok := token.(xml.StartElement); ok {
+			root = start
+			break
+		}
+	}
+	if root.Name.Local != "Delete" {
+		return nil, false, errMalformedXML
+	}
+
+	for {
+		token, err := decoder.Token()
+		if err != nil {
+			return nil, false, errMalformedXML
+		}
+		switch tok := token.(type) {
+		case xml.StartElement:
+			switch tok.Name.Local {
+			case "Object":
+				if len(keys) >= maxDeleteObjects {
+					return nil, false, errTooManyObjects
+				}
+				var obj deleteObject
+				if err := decoder.DecodeElement(&obj, &tok); err != nil || obj.Key == "" {
+					return nil, false, errMalformedXML
+				}
+				keys = append(keys, obj.Key)
+			case "Quiet":
+				if err := decoder.DecodeElement(&quiet, &tok); err != nil {
+					return nil, false, errMalformedXML
+				}
+			default:
+				if err := decoder.Skip(); err != nil {
+					return nil, false, errMalformedXML
+				}
+			}
+		case xml.EndElement:
+			if tok.Name == root.Name {
+				if len(keys) == 0 {
+					return nil, false, errMalformedXML
+				}
+				return keys, quiet, nil
+			}
+		}
+	}
+}

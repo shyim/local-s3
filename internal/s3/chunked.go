@@ -12,7 +12,9 @@ import (
 	"hash/crc32"
 	"hash/crc64"
 	"io"
+	"math/bits"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -25,20 +27,16 @@ var ErrBadDigest = errors.New("checksum mismatch")
 // the x-amz-decoded-content-length the client declared.
 var ErrIncompleteBody = errors.New("incomplete body")
 
-// crc64NVMeTable is the table for CRC-64/NVME (poly 0xAD93D23594C93659,
-// init/xorout all-ones, reflected), which Go's crc64 implements once the
-// polynomial is bit-reversed. Check value for "123456789" is
-// 0xAE8B14860A799888.
-var crc64NVMeTable = crc64.MakeTable(reverseBits64(0xAD93D23594C93659))
+var (
+	// crc32CastagnoliTable is precomputed once for CRC-32C checksums.
+	crc32CastagnoliTable = crc32.MakeTable(crc32.Castagnoli)
 
-func reverseBits64(x uint64) uint64 {
-	var r uint64
-	for i := 0; i < 64; i++ {
-		r = (r << 1) | (x & 1)
-		x >>= 1
-	}
-	return r
-}
+	// crc64NVMeTable is the table for CRC-64/NVME (poly 0xAD93D23594C93659,
+	// init/xorout all-ones, reflected), which Go's crc64 implements once the
+	// polynomial is bit-reversed. Check value for "123456789" is
+	// 0xAE8B14860A799888.
+	crc64NVMeTable = crc64.MakeTable(bits.Reverse64(0xAD93D23594C93659))
+)
 
 type checksumAlgorithm struct {
 	newHash func() hash.Hash
@@ -49,23 +47,19 @@ var checksumAlgorithms = map[string]checksumAlgorithm{
 	"crc32": {
 		newHash: func() hash.Hash { return crc32.NewIEEE() },
 		sum: func(h hash.Hash) []byte {
-			s := h.(hash.Hash32).Sum32()
-			return []byte{byte(s >> 24), byte(s >> 16), byte(s >> 8), byte(s)}
+			return binary.BigEndian.AppendUint32(nil, h.(hash.Hash32).Sum32())
 		},
 	},
 	"crc32c": {
-		newHash: func() hash.Hash { return crc32.New(crc32.MakeTable(crc32.Castagnoli)) },
+		newHash: func() hash.Hash { return crc32.New(crc32CastagnoliTable) },
 		sum: func(h hash.Hash) []byte {
-			s := h.(hash.Hash32).Sum32()
-			return []byte{byte(s >> 24), byte(s >> 16), byte(s >> 8), byte(s)}
+			return binary.BigEndian.AppendUint32(nil, h.(hash.Hash32).Sum32())
 		},
 	},
 	"crc64nvme": {
 		newHash: func() hash.Hash { return crc64.New(crc64NVMeTable) },
 		sum: func(h hash.Hash) []byte {
-			b := make([]byte, 8)
-			binary.BigEndian.PutUint64(b, h.(hash.Hash64).Sum64())
-			return b
+			return binary.BigEndian.AppendUint64(nil, h.(hash.Hash64).Sum64())
 		},
 	},
 	"sha1": {
@@ -86,7 +80,7 @@ func isAWSChunkedRequest(r *http.Request) bool {
 		return true
 	}
 	for _, enc := range r.Header.Values("Content-Encoding") {
-		for _, part := range strings.Split(enc, ",") {
+		for part := range strings.SplitSeq(enc, ",") {
 			if strings.EqualFold(strings.TrimSpace(part), "aws-chunked") {
 				return true
 			}
@@ -119,14 +113,9 @@ type payloadReader struct {
 func newPayloadReader(r *http.Request) *payloadReader {
 	p := &payloadReader{
 		src:        r.Body,
-		br:         bufio.NewReader(r.Body),
 		maxDecoded: -1,
-		hashes:     make(map[string]hash.Hash, len(checksumAlgorithms)),
 		expect:     map[string]string{},
 		required:   map[string]struct{}{},
-	}
-	for algo, def := range checksumAlgorithms {
-		p.hashes[algo] = def.newHash()
 	}
 
 	// Checksums sent as regular headers apply to both plain and chunked
@@ -149,6 +138,7 @@ func newPayloadReader(r *http.Request) *payloadReader {
 
 	if isAWSChunkedRequest(r) {
 		p.chunked = true
+		p.br = bufio.NewReader(r.Body)
 		if values := r.Header.Values("X-Amz-Decoded-Content-Length"); len(values) > 0 {
 			n, err := strconv.ParseUint(values[0], 10, 63)
 			if err != nil || len(values) != 1 {
@@ -166,7 +156,37 @@ func newPayloadReader(r *http.Request) *payloadReader {
 			}
 		}
 	}
+
+	p.initHashers()
 	return p
+}
+
+// initHashers allocates only the hashers that can actually be verified:
+//   - Plain uploads: only algorithms sent via x-amz-checksum-* headers (none in the common case).
+//   - Chunked uploads with X-Amz-Trailer: only declared trailer + header algorithms.
+//   - Chunked uploads without X-Amz-Trailer: all supported algorithms, since any trailer may appear.
+func (p *payloadReader) initHashers() {
+	if p.chunked && len(p.required) == 0 {
+		p.hashes = make(map[string]hash.Hash, len(checksumAlgorithms))
+		for algo, def := range checksumAlgorithms {
+			p.hashes[algo] = def.newHash()
+		}
+		return
+	}
+
+	needed := len(p.expect) + len(p.required)
+	if needed == 0 {
+		return
+	}
+	p.hashes = make(map[string]hash.Hash, needed)
+	for algo := range p.expect {
+		p.hashes[algo] = checksumAlgorithms[algo].newHash()
+	}
+	for algo := range p.required {
+		if _, exists := p.hashes[algo]; !exists {
+			p.hashes[algo] = checksumAlgorithms[algo].newHash()
+		}
+	}
 }
 
 // ChecksumHeader returns the algorithm and base64 checksum that were verified
@@ -258,11 +278,31 @@ func (p *payloadReader) finish() error {
 	if p.maxDecoded >= 0 && p.decoded != p.maxDecoded {
 		return fmt.Errorf("%w: got %d bytes, client declared %d", ErrIncompleteBody, p.decoded, p.maxDecoded)
 	}
-	for algo := range p.required {
-		return fmt.Errorf("%w: missing x-amz-checksum-%s trailer", ErrBadDigest, algo)
+	if len(p.required) > 0 {
+		missing := make([]string, 0, len(p.required))
+		for algo := range p.required {
+			missing = append(missing, algo)
+		}
+		slices.Sort(missing)
+		return fmt.Errorf("%w: missing x-amz-checksum-%s trailer", ErrBadDigest, missing[0])
 	}
-	for algo, expected := range p.expect {
-		sum := base64.StdEncoding.EncodeToString(checksumAlgorithms[algo].sum(p.hashes[algo]))
+	if len(p.expect) == 0 {
+		return nil
+	}
+
+	algos := make([]string, 0, len(p.expect))
+	for algo := range p.expect {
+		algos = append(algos, algo)
+	}
+	slices.Sort(algos)
+
+	for _, algo := range algos {
+		expected := p.expect[algo]
+		h, ok := p.hashes[algo]
+		if !ok {
+			return fmt.Errorf("%w: unexpected x-amz-checksum-%s trailer", ErrBadDigest, algo)
+		}
+		sum := base64.StdEncoding.EncodeToString(checksumAlgorithms[algo].sum(h))
 		if sum != expected {
 			return fmt.Errorf("%w: x-amz-checksum-%s: client sent %s, payload hashes to %s", ErrBadDigest, algo, expected, sum)
 		}

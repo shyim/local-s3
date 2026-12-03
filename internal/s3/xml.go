@@ -1,0 +1,130 @@
+package s3
+
+import (
+	"bytes"
+	"encoding/xml"
+	"errors"
+	"log"
+	"net/http"
+
+	"github.com/shyim/local-s3/internal/storage"
+)
+
+const s3XMLNS = "http://s3.amazonaws.com/doc/2006-03-01/"
+
+var defaultOwner = xmlOwner{
+	ID:          "local-s3",
+	DisplayName: "Local S3",
+}
+
+type xmlOwner struct {
+	ID          string `xml:"ID"`
+	DisplayName string `xml:"DisplayName"`
+}
+
+type xmlErrorResponse struct {
+	XMLName xml.Name `xml:"Error"`
+	Code    string   `xml:"Code"`
+	Message string   `xml:"Message"`
+}
+
+type xmlBucket struct {
+	Name         string `xml:"Name"`
+	CreationDate string `xml:"CreationDate"`
+}
+
+type xmlListBucketsResult struct {
+	XMLName xml.Name    `xml:"ListAllMyBucketsResult"`
+	Xmlns   string      `xml:"xmlns,attr"`
+	Owner   xmlOwner    `xml:"Owner"`
+	Buckets []xmlBucket `xml:"Buckets>Bucket"`
+}
+
+type xmlObjectContent struct {
+	Key          string    `xml:"Key"`
+	LastModified string    `xml:"LastModified"`
+	ETag         string    `xml:"ETag"`
+	Size         int64     `xml:"Size"`
+	StorageClass string    `xml:"StorageClass"`
+	Owner        *xmlOwner `xml:"Owner,omitempty"`
+}
+
+type xmlCommonPrefix struct {
+	Prefix string `xml:"Prefix"`
+}
+
+type xmlListBucketResult struct {
+	XMLName        xml.Name           `xml:"ListBucketResult"`
+	Xmlns          string             `xml:"xmlns,attr"`
+	Name           string             `xml:"Name"`
+	Prefix         string             `xml:"Prefix"`
+	Delimiter      string             `xml:"Delimiter,omitempty"`
+	MaxKeys        int                `xml:"MaxKeys"`
+	KeyCount       *int               `xml:"KeyCount,omitempty"`
+	IsTruncated    bool               `xml:"IsTruncated"`
+	Contents       []xmlObjectContent `xml:"Contents"`
+	CommonPrefixes []xmlCommonPrefix  `xml:"CommonPrefixes,omitempty"`
+}
+
+type xmlDeletedObject struct {
+	Key string `xml:"Key"`
+}
+
+type xmlDeleteError struct {
+	Key     string `xml:"Key"`
+	Code    string `xml:"Code"`
+	Message string `xml:"Message"`
+}
+
+type xmlDeleteResult struct {
+	XMLName xml.Name           `xml:"DeleteResult"`
+	Xmlns   string             `xml:"xmlns,attr"`
+	Deleted []xmlDeletedObject `xml:"Deleted,omitempty"`
+	Errors  []xmlDeleteError   `xml:"Error,omitempty"`
+}
+
+func writeXMLResponse(w http.ResponseWriter, status int, v any) {
+	var buf bytes.Buffer
+	buf.WriteString(xml.Header)
+	enc := xml.NewEncoder(&buf)
+	enc.Indent("", "  ")
+	if err := enc.Encode(v); err != nil {
+		log.Printf("Error encoding XML response: %v", err)
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/xml")
+	w.WriteHeader(status)
+	if _, err := w.Write(buf.Bytes()); err != nil {
+		log.Printf("Error writing XML response: %v", err)
+	}
+}
+
+func writeError(w http.ResponseWriter, r *http.Request, status int, code, message string) {
+	if r.Method == http.MethodHead {
+		w.WriteHeader(status)
+		return
+	}
+	writeXMLResponse(w, status, xmlErrorResponse{Code: code, Message: message})
+}
+
+func writeStorageError(w http.ResponseWriter, r *http.Request, err error) {
+	status, code, msg := mapStorageError(err)
+	writeError(w, r, status, code, msg)
+}
+
+func mapStorageError(err error) (status int, code, message string) {
+	switch {
+	case errors.Is(err, storage.ErrInvalidBucket):
+		return http.StatusBadRequest, "InvalidBucketName", "The specified bucket is not valid"
+	case errors.Is(err, storage.ErrInvalidKey):
+		return http.StatusBadRequest, "InvalidArgument", "The specified key is not valid"
+	case errors.Is(err, storage.ErrBucketNotFound):
+		return http.StatusNotFound, "NoSuchBucket", "The specified bucket does not exist"
+	case errors.Is(err, storage.ErrObjectNotFound):
+		return http.StatusNotFound, "NoSuchKey", "The specified key does not exist"
+	default:
+		return http.StatusInternalServerError, "InternalError", err.Error()
+	}
+}
