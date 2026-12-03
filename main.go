@@ -49,9 +49,9 @@ func main() {
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	if err := run(ctx, cfg, logger); err != nil {
+	err := run(ctx, cfg, logger)
+	stop()
+	if err != nil {
 		logger.Error("server exited with error", "error", err)
 		os.Exit(1)
 	}

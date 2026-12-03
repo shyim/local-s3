@@ -2,13 +2,11 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -26,7 +24,6 @@ import (
 	"github.com/shyim/local-s3/internal/auth"
 	s3handler "github.com/shyim/local-s3/internal/s3"
 	"github.com/shyim/local-s3/internal/storage"
-	"github.com/shyim/local-s3/internal/ui"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -36,54 +33,58 @@ const (
 	testSecretKey = "testsecretkey"
 )
 
-func setupTestServer(t *testing.T) (*s3.Client, func()) {
+func setupTestServerWithAccount(t *testing.T, account auth.Account, buckets ...string) *s3.Client {
 	t.Helper()
 
-	dataDir, err := os.MkdirTemp("", "s3-test-*")
+	store, err := storage.New(t.TempDir())
 	require.NoError(t, err)
+	t.Cleanup(func() {
+		assert.NoError(t, store.Close())
+	})
 
-	store, err := storage.New(dataDir)
-	require.NoError(t, err)
-
-	accounts := []auth.Account{
-		{
-			Name:            "test",
-			AccessKeyID:     testAccessKey,
-			SecretAccessKey: testSecretKey,
-		},
+	for _, b := range buckets {
+		require.NoError(t, store.EnsureBucket(b))
 	}
 
-	mux := http.NewServeMux()
-	ui.Register(mux, store, accounts)
-	mux.Handle("/", s3handler.NewHandler(store, auth.NewAuthenticator(accounts)))
+	srv := httptest.NewServer(newMux(store, []auth.Account{account}))
+	t.Cleanup(srv.Close)
 
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-
-	server := &http.Server{Handler: mux}
-	go server.Serve(listener)
-
-	endpoint := "http://" + listener.Addr().String()
-
-	cfg, err := config.LoadDefaultConfig(context.TODO(),
+	cfg, err := config.LoadDefaultConfig(t.Context(),
 		config.WithRegion("us-east-1"),
-		config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(testAccessKey, testSecretKey, "")),
+		config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(account.AccessKeyID, account.SecretAccessKey, "")),
 	)
 	require.NoError(t, err)
 
-	client := s3.NewFromConfig(cfg, func(o *s3.Options) {
-		o.BaseEndpoint = aws.String(endpoint)
+	return s3.NewFromConfig(cfg, func(o *s3.Options) {
+		o.BaseEndpoint = aws.String(srv.URL)
 		o.UsePathStyle = true
 	})
+}
 
-	cleanup := func() {
-		server.Close()
-		listener.Close()
-		_ = store.Close()
-		os.RemoveAll(dataDir)
+func setupTestServer(t *testing.T) *s3.Client {
+	t.Helper()
+	return setupTestServerWithAccount(t, auth.Account{
+		Name:            "test",
+		AccessKeyID:     testAccessKey,
+		SecretAccessKey: testSecretKey,
+	})
+}
+
+func setupHandlerTest(t *testing.T, buckets ...string) (*s3handler.Handler, *storage.Storage, string) {
+	t.Helper()
+
+	dataDir := t.TempDir()
+	store, err := storage.New(dataDir)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		assert.NoError(t, store.Close())
+	})
+
+	for _, b := range buckets {
+		require.NoError(t, store.EnsureBucket(b))
 	}
 
-	return client, cleanup
+	return s3handler.NewHandler(store, nil), store, dataDir
 }
 
 func assertAPIErrorCode(t *testing.T, err error, code string) {
@@ -97,10 +98,8 @@ func assertAPIErrorCode(t *testing.T, err error, code string) {
 }
 
 func TestCreateBucket(t *testing.T) {
-	client, cleanup := setupTestServer(t)
-	defer cleanup()
-
-	ctx := context.TODO()
+	client := setupTestServer(t)
+	ctx := t.Context()
 
 	_, err := client.CreateBucket(ctx, &s3.CreateBucketInput{
 		Bucket: aws.String("test-bucket"),
@@ -115,10 +114,8 @@ func TestCreateBucket(t *testing.T) {
 }
 
 func TestHeadBucket(t *testing.T) {
-	client, cleanup := setupTestServer(t)
-	defer cleanup()
-
-	ctx := context.TODO()
+	client := setupTestServer(t)
+	ctx := t.Context()
 
 	_, err := client.CreateBucket(ctx, &s3.CreateBucketInput{
 		Bucket: aws.String("test-bucket"),
@@ -137,10 +134,8 @@ func TestHeadBucket(t *testing.T) {
 }
 
 func TestPutGetObject(t *testing.T) {
-	client, cleanup := setupTestServer(t)
-	defer cleanup()
-
-	ctx := context.TODO()
+	client := setupTestServer(t)
+	ctx := t.Context()
 
 	_, err := client.CreateBucket(ctx, &s3.CreateBucketInput{
 		Bucket: aws.String("test-bucket"),
@@ -161,7 +156,7 @@ func TestPutGetObject(t *testing.T) {
 		Key:    aws.String("test.txt"),
 	})
 	require.NoError(t, err)
-	defer result.Body.Close()
+	defer func() { _ = result.Body.Close() }()
 
 	body, err := io.ReadAll(result.Body)
 	require.NoError(t, err)
@@ -174,11 +169,7 @@ func TestPutGetObject(t *testing.T) {
 // containing the raw chunk framing. The stored object must contain exactly the
 // uploaded bytes.
 func TestPutObjectAwsChunkedUpload(t *testing.T) {
-	store, err := storage.New(t.TempDir())
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = store.Close() })
-	require.NoError(t, store.EnsureBucket("test-bucket"))
-	handler := s3handler.NewHandler(store, nil)
+	handler, _, _ := setupHandlerTest(t, "test-bucket")
 
 	content := "hi\n"               // echo "hi" > test.txt
 	const checksum = "JYwwIoi0PuE=" // CRC64NVME from issue #9
@@ -211,11 +202,7 @@ func TestPutObjectAwsChunkedUpload(t *testing.T) {
 }
 
 func TestPutObjectAwsChunkedMultiChunk(t *testing.T) {
-	store, err := storage.New(t.TempDir())
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = store.Close() })
-	require.NoError(t, store.EnsureBucket("test-bucket"))
-	handler := s3handler.NewHandler(store, nil)
+	handler, _, _ := setupHandlerTest(t, "test-bucket")
 
 	chunks := []string{"hello", " ", "wor", "ld!"}
 	content := strings.Join(chunks, "")
@@ -242,11 +229,7 @@ func TestPutObjectAwsChunkedMultiChunk(t *testing.T) {
 }
 
 func TestPutObjectAwsChunkedBadChecksum(t *testing.T) {
-	store, err := storage.New(t.TempDir())
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = store.Close() })
-	require.NoError(t, store.EnsureBucket("test-bucket"))
-	handler := s3handler.NewHandler(store, nil)
+	handler, store, _ := setupHandlerTest(t, "test-bucket")
 
 	content := "hi\n"
 	var body strings.Builder
@@ -268,7 +251,7 @@ func TestPutObjectAwsChunkedBadChecksum(t *testing.T) {
 	assert.Equal(t, http.StatusNotFound, getResp.Code)
 
 	const original = "original contents"
-	_, err = store.PutObject("test-bucket", "bad.txt", strings.NewReader(original))
+	_, err := store.PutObject("test-bucket", "bad.txt", strings.NewReader(original))
 	require.NoError(t, err)
 	resp = httptest.NewRecorder()
 	retry := httptest.NewRequest(http.MethodPut, req.URL.Path, strings.NewReader(body.String()))
@@ -283,11 +266,7 @@ func TestPutObjectAwsChunkedBadChecksum(t *testing.T) {
 }
 
 func TestPutObjectAwsChunkedRejectsInvalidDeclarations(t *testing.T) {
-	store, err := storage.New(t.TempDir())
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = store.Close() })
-	require.NoError(t, store.EnsureBucket("test-bucket"))
-	handler := s3handler.NewHandler(store, nil)
+	handler, _, _ := setupHandlerTest(t, "test-bucket")
 
 	const checksum = "JYwwIoi0PuE="
 	const payload = "3\r\nhi\n\r\n0\r\n"
@@ -320,10 +299,8 @@ func TestPutObjectAwsChunkedRejectsInvalidDeclarations(t *testing.T) {
 }
 
 func TestGetObjectMissingKey(t *testing.T) {
-	client, cleanup := setupTestServer(t)
-	defer cleanup()
-
-	ctx := context.TODO()
+	client := setupTestServer(t)
+	ctx := t.Context()
 
 	_, err := client.CreateBucket(ctx, &s3.CreateBucketInput{
 		Bucket: aws.String("test-bucket"),
@@ -338,10 +315,8 @@ func TestGetObjectMissingKey(t *testing.T) {
 }
 
 func TestGetObjectMissingBucket(t *testing.T) {
-	client, cleanup := setupTestServer(t)
-	defer cleanup()
-
-	ctx := context.TODO()
+	client := setupTestServer(t)
+	ctx := t.Context()
 
 	_, err := client.GetObject(ctx, &s3.GetObjectInput{
 		Bucket: aws.String("missing-bucket"),
@@ -351,10 +326,8 @@ func TestGetObjectMissingBucket(t *testing.T) {
 }
 
 func TestHeadObject(t *testing.T) {
-	client, cleanup := setupTestServer(t)
-	defer cleanup()
-
-	ctx := context.TODO()
+	client := setupTestServer(t)
+	ctx := t.Context()
 
 	_, err := client.CreateBucket(ctx, &s3.CreateBucketInput{
 		Bucket: aws.String("test-bucket"),
@@ -379,10 +352,8 @@ func TestHeadObject(t *testing.T) {
 }
 
 func TestDeleteObject(t *testing.T) {
-	client, cleanup := setupTestServer(t)
-	defer cleanup()
-
-	ctx := context.TODO()
+	client := setupTestServer(t)
+	ctx := t.Context()
 
 	_, err := client.CreateBucket(ctx, &s3.CreateBucketInput{
 		Bucket: aws.String("test-bucket"),
@@ -410,10 +381,9 @@ func TestDeleteObject(t *testing.T) {
 }
 
 func TestDeleteObjects(t *testing.T) {
-	client, cleanup := setupTestServer(t)
-	defer cleanup()
+	client := setupTestServer(t)
+	ctx := t.Context()
 
-	ctx := context.TODO()
 	_, err := client.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String("test-bucket")})
 	require.NoError(t, err)
 
@@ -455,14 +425,13 @@ func TestDeleteObjects(t *testing.T) {
 		Key:    aws.String("keep.txt"),
 	})
 	require.NoError(t, err)
-	object.Body.Close()
+	assert.NoError(t, object.Body.Close())
 }
 
 func TestDeleteObjectsQuiet(t *testing.T) {
-	client, cleanup := setupTestServer(t)
-	defer cleanup()
+	client := setupTestServer(t)
+	ctx := t.Context()
 
-	ctx := context.TODO()
 	_, err := client.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String("test-bucket")})
 	require.NoError(t, err)
 	_, err = client.PutObject(ctx, &s3.PutObjectInput{
@@ -490,10 +459,9 @@ func TestDeleteObjectsQuiet(t *testing.T) {
 }
 
 func TestDeleteObjectsMissingBucket(t *testing.T) {
-	client, cleanup := setupTestServer(t)
-	defer cleanup()
+	client := setupTestServer(t)
 
-	_, err := client.DeleteObjects(context.TODO(), &s3.DeleteObjectsInput{
+	_, err := client.DeleteObjects(t.Context(), &s3.DeleteObjectsInput{
 		Bucket: aws.String("missing-bucket"),
 		Delete: &types.Delete{Objects: []types.ObjectIdentifier{{Key: aws.String("test.txt")}}},
 	})
@@ -501,17 +469,11 @@ func TestDeleteObjectsMissingBucket(t *testing.T) {
 }
 
 func TestDeleteObjectsRejectsMalformedAndUnsafeKeys(t *testing.T) {
-	dataDir := t.TempDir()
-	store, err := storage.New(dataDir)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = store.Close() })
-	require.NoError(t, store.EnsureBucket("test-bucket"))
-	require.NoError(t, store.EnsureBucket("empty-bucket"))
-	_, err = store.PutObject("test-bucket", "keep.txt", bytes.NewReader([]byte("keep")))
+	handler, store, dataDir := setupHandlerTest(t, "test-bucket", "empty-bucket")
+	_, err := store.PutObject("test-bucket", "keep.txt", bytes.NewReader([]byte("keep")))
 	require.NoError(t, err)
 	outsidePath := filepath.Join(dataDir, "outside.txt")
 	require.NoError(t, os.WriteFile(outsidePath, []byte("outside"), 0o600))
-	handler := s3handler.NewHandler(store, nil)
 
 	tooManyKeys := `<Delete><Object><Key>keep.txt</Key></Object>` +
 		strings.Repeat(`<Object><Key>extra.txt</Key></Object>`, 1000) + `</Delete>`
@@ -543,10 +505,8 @@ func TestDeleteObjectsRejectsMalformedAndUnsafeKeys(t *testing.T) {
 }
 
 func TestListObjectsV2(t *testing.T) {
-	client, cleanup := setupTestServer(t)
-	defer cleanup()
-
-	ctx := context.TODO()
+	client := setupTestServer(t)
+	ctx := t.Context()
 
 	_, err := client.CreateBucket(ctx, &s3.CreateBucketInput{
 		Bucket: aws.String("test-bucket"),
@@ -596,10 +556,8 @@ func TestListObjectsV2(t *testing.T) {
 }
 
 func TestNestedObjects(t *testing.T) {
-	client, cleanup := setupTestServer(t)
-	defer cleanup()
-
-	ctx := context.TODO()
+	client := setupTestServer(t)
+	ctx := t.Context()
 
 	_, err := client.CreateBucket(ctx, &s3.CreateBucketInput{
 		Bucket: aws.String("test-bucket"),
@@ -621,7 +579,7 @@ func TestNestedObjects(t *testing.T) {
 		Key:    aws.String(key),
 	})
 	require.NoError(t, err)
-	defer result.Body.Close()
+	defer func() { _ = result.Body.Close() }()
 
 	body, err := io.ReadAll(result.Body)
 	require.NoError(t, err)
@@ -642,50 +600,14 @@ func TestNestedObjects(t *testing.T) {
 }
 
 func TestReadOnlyAccount(t *testing.T) {
-	dataDir, err := os.MkdirTemp("", "s3-test-*")
-	require.NoError(t, err)
-	defer os.RemoveAll(dataDir)
+	client := setupTestServerWithAccount(t, auth.Account{
+		Name:            "readonly",
+		AccessKeyID:     "rokey",
+		SecretAccessKey: "rosecret",
+		ReadOnly:        true,
+	}, "test-bucket")
 
-	store, err := storage.New(dataDir)
-	require.NoError(t, err)
-	defer func() { _ = store.Close() }()
-	store.EnsureBucket("test-bucket")
-
-	accounts := []auth.Account{
-		{
-			Name:            "readonly",
-			AccessKeyID:     "rokey",
-			SecretAccessKey: "rosecret",
-			ReadOnly:        true,
-		},
-	}
-
-	mux := http.NewServeMux()
-	ui.Register(mux, store, accounts)
-	mux.Handle("/", s3handler.NewHandler(store, auth.NewAuthenticator(accounts)))
-
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	defer listener.Close()
-
-	server := &http.Server{Handler: mux}
-	go server.Serve(listener)
-	defer server.Close()
-
-	cfg, err := config.LoadDefaultConfig(context.TODO(),
-		config.WithRegion("us-east-1"),
-		config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider("rokey", "rosecret", "")),
-	)
-	require.NoError(t, err)
-
-	client := s3.NewFromConfig(cfg, func(o *s3.Options) {
-		o.BaseEndpoint = aws.String("http://" + listener.Addr().String())
-		o.UsePathStyle = true
-	})
-
-	ctx := context.TODO()
-
-	_, err = client.PutObject(ctx, &s3.PutObjectInput{
+	_, err := client.PutObject(t.Context(), &s3.PutObjectInput{
 		Bucket: aws.String("test-bucket"),
 		Key:    aws.String("test.txt"),
 		Body:   bytes.NewReader([]byte("hello")),
@@ -694,10 +616,8 @@ func TestReadOnlyAccount(t *testing.T) {
 }
 
 func TestPresignedGetObject(t *testing.T) {
-	client, cleanup := setupTestServer(t)
-	defer cleanup()
-
-	ctx := context.TODO()
+	client := setupTestServer(t)
+	ctx := t.Context()
 
 	_, err := client.CreateBucket(ctx, &s3.CreateBucketInput{
 		Bucket: aws.String("test-bucket"),
@@ -719,9 +639,11 @@ func TestPresignedGetObject(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	resp, err := http.Get(presignResult.URL)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, presignResult.URL, nil)
 	require.NoError(t, err)
-	defer resp.Body.Close()
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	defer func() { _ = resp.Body.Close() }()
 
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
 
@@ -731,10 +653,8 @@ func TestPresignedGetObject(t *testing.T) {
 }
 
 func TestPresignedPutObject(t *testing.T) {
-	client, cleanup := setupTestServer(t)
-	defer cleanup()
-
-	ctx := context.TODO()
+	client := setupTestServer(t)
+	ctx := t.Context()
 
 	_, err := client.CreateBucket(ctx, &s3.CreateBucketInput{
 		Bucket: aws.String("test-bucket"),
@@ -749,12 +669,12 @@ func TestPresignedPutObject(t *testing.T) {
 	require.NoError(t, err)
 
 	content := []byte("presigned upload content")
-	req, err := http.NewRequest(http.MethodPut, presignResult.URL, bytes.NewReader(content))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, presignResult.URL, bytes.NewReader(content))
 	require.NoError(t, err)
 
 	resp, err := http.DefaultClient.Do(req)
 	require.NoError(t, err)
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
 
@@ -763,7 +683,7 @@ func TestPresignedPutObject(t *testing.T) {
 		Key:    aws.String("presigned-upload.txt"),
 	})
 	require.NoError(t, err)
-	defer result.Body.Close()
+	defer func() { _ = result.Body.Close() }()
 
 	body, err := io.ReadAll(result.Body)
 	require.NoError(t, err)
@@ -771,52 +691,17 @@ func TestPresignedPutObject(t *testing.T) {
 }
 
 func TestBucketRestriction(t *testing.T) {
-	dataDir, err := os.MkdirTemp("", "s3-test-*")
-	require.NoError(t, err)
-	defer os.RemoveAll(dataDir)
+	client := setupTestServerWithAccount(t, auth.Account{
+		Name:            "restricted",
+		AccessKeyID:     "rkey",
+		SecretAccessKey: "rsecret",
+		Buckets:         []string{"allowed-bucket"},
+	}, "allowed-bucket", "forbidden-bucket")
 
-	store, err := storage.New(dataDir)
-	require.NoError(t, err)
-	defer func() { _ = store.Close() }()
-	store.EnsureBucket("allowed-bucket")
-	store.EnsureBucket("forbidden-bucket")
-
-	accounts := []auth.Account{
-		{
-			Name:            "restricted",
-			AccessKeyID:     "rkey",
-			SecretAccessKey: "rsecret",
-			Buckets:         []string{"allowed-bucket"},
-		},
-	}
-
-	mux := http.NewServeMux()
-	ui.Register(mux, store, accounts)
-	mux.Handle("/", s3handler.NewHandler(store, auth.NewAuthenticator(accounts)))
-
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	defer listener.Close()
-
-	server := &http.Server{Handler: mux}
-	go server.Serve(listener)
-	defer server.Close()
-
-	cfg, err := config.LoadDefaultConfig(context.TODO(),
-		config.WithRegion("us-east-1"),
-		config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider("rkey", "rsecret", "")),
-	)
-	require.NoError(t, err)
-
-	client := s3.NewFromConfig(cfg, func(o *s3.Options) {
-		o.BaseEndpoint = aws.String("http://" + listener.Addr().String())
-		o.UsePathStyle = true
-	})
-
-	ctx := context.TODO()
+	ctx := t.Context()
 
 	// Allowed bucket should work
-	_, err = client.HeadBucket(ctx, &s3.HeadBucketInput{
+	_, err := client.HeadBucket(ctx, &s3.HeadBucketInput{
 		Bucket: aws.String("allowed-bucket"),
 	})
 	require.NoError(t, err)
@@ -836,13 +721,9 @@ func TestBucketRestriction(t *testing.T) {
 }
 
 func TestS3StorageHardeningAndListing(t *testing.T) {
-	dataDir := t.TempDir()
-	store, err := storage.New(dataDir)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = store.Close() })
+	handler, store, dataDir := setupHandlerTest(t, "test-bucket")
 
-	require.NoError(t, store.EnsureBucket("test-bucket"))
-	_, err = store.PutObject("test-bucket", "a.txt", strings.NewReader("a"))
+	_, err := store.PutObject("test-bucket", "a.txt", strings.NewReader("a"))
 	require.NoError(t, err)
 	_, err = store.PutObject("test-bucket", "docs/readme.txt", strings.NewReader("readme"))
 	require.NoError(t, err)
@@ -851,8 +732,6 @@ func TestS3StorageHardeningAndListing(t *testing.T) {
 
 	outsidePath := filepath.Join(dataDir, "outside.txt")
 	require.NoError(t, os.WriteFile(outsidePath, []byte("secret"), 0o600))
-
-	handler := s3handler.NewHandler(store, nil)
 
 	t.Run("rejects invalid bucket names", func(t *testing.T) {
 		for _, tc := range []struct {
@@ -962,10 +841,8 @@ func TestS3StorageHardeningAndListing(t *testing.T) {
 }
 
 func TestSpecialCharObjectKeySigV4(t *testing.T) {
-	client, cleanup := setupTestServer(t)
-	defer cleanup()
-
-	ctx := context.TODO()
+	client := setupTestServer(t)
+	ctx := t.Context()
 
 	_, err := client.CreateBucket(ctx, &s3.CreateBucketInput{
 		Bucket: aws.String("test-bucket"),
@@ -1000,7 +877,9 @@ func TestSpecialCharObjectKeySigV4(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	resp, err := http.Get(presigned.URL)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, presigned.URL, nil)
+	require.NoError(t, err)
+	resp, err := http.DefaultClient.Do(req)
 	require.NoError(t, err)
 	defer func() { _ = resp.Body.Close() }()
 	require.Equal(t, http.StatusOK, resp.StatusCode)

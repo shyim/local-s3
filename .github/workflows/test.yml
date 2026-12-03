@@ -29,4 +29,11 @@ jobs:
 
       - run: templ generate
 
-      - run: go test -v -count=1 ./...
+      - run: go vet ./...
+
+      - name: Run golangci-lint
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2
+
+      - run: go test -race -v -count=1 ./...

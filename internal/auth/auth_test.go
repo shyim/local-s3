@@ -208,6 +208,7 @@ func TestVerifyRequestHeaderFormats(t *testing.T) {
 
 	tests := []struct {
 		name    string
+		method  string
 		format  string
 		path    string
 		query   url.Values
@@ -215,21 +216,25 @@ func TestVerifyRequestHeaderFormats(t *testing.T) {
 	}{
 		{
 			name:   "exaws style, no space after comma",
+			method: http.MethodGet,
 			format: "exaws",
 			path:   "/bucket/key",
 		},
 		{
 			name:   "aws sdk style, space after comma",
+			method: http.MethodPut,
 			format: "aws",
 			path:   "/bucket/key",
 		},
 		{
 			name:   "special characters and utf8 in URI path",
+			method: http.MethodGet,
 			format: "aws",
 			path:   "/bucket/dir/my file+1 (café) 100%.txt",
 		},
 		{
 			name:   "query params with empty value and duplicate keys",
+			method: http.MethodPost,
 			format: "aws",
 			path:   "/bucket",
 			query: url.Values{
@@ -240,6 +245,7 @@ func TestVerifyRequestHeaderFormats(t *testing.T) {
 		},
 		{
 			name:   "multi-value header and sequential whitespace normalization",
+			method: http.MethodGet,
 			format: "aws",
 			path:   "/bucket/key",
 			headers: http.Header{
@@ -250,7 +256,7 @@ func TestVerifyRequestHeaderFormats(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			r := buildSignedRequest(t, acc, http.MethodGet, tt.path, tt.query, tt.headers, "20240101T000000Z", tt.format)
+			r := buildSignedRequest(t, acc, tt.method, tt.path, tt.query, tt.headers, "20240101T000000Z", tt.format)
 			got := authenticator.VerifyRequest(r)
 			require.NotNil(t, got)
 			assert.Equal(t, "test", got.Name)
@@ -326,6 +332,16 @@ func TestVerifyPresignedRequest(t *testing.T) {
 			return signTime.Add(5 * time.Minute)
 		}))
 		r := buildPresignedRequest(t, acc, http.MethodGet, "/bucket/my file+1.txt", url.Values{"response-content-type": {"text/plain"}}, signTime, 300)
+		got := authAt.VerifyPresignedRequest(r)
+		require.NotNil(t, got)
+		assert.Equal(t, "presign", got.Name)
+	})
+
+	t.Run("valid presigned PUT URL within expiry window", func(t *testing.T) {
+		authAt := NewAuthenticator([]Account{acc}, WithClock(func() time.Time {
+			return signTime.Add(time.Minute)
+		}))
+		r := buildPresignedRequest(t, acc, http.MethodPut, "/bucket/upload.txt", nil, signTime, 300)
 		got := authAt.VerifyPresignedRequest(r)
 		require.NotNil(t, got)
 		assert.Equal(t, "presign", got.Name)

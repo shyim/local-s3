@@ -258,8 +258,9 @@ func (s *Storage) ListObjects(bucket string, opts ListOptions) (*ListResult, err
 			}
 		case d.Type()&fs.ModeSymlink != 0:
 			// Resolve symlink strictly within bucketRoot; skip broken, escaping, or non-regular targets.
-			info, err = bucketRoot.Stat(filepath.FromSlash(p))
-			if err != nil || !info.Mode().IsRegular() {
+			var ok bool
+			info, ok = resolveSymlinkTarget(bucketRoot, p)
+			if !ok {
 				return nil
 			}
 		default:
@@ -610,6 +611,14 @@ func (s *Storage) createUploadTemp() (string, *os.File, error) {
 		}
 	}
 	return "", nil, errors.New("create temp upload file: exhausted attempts")
+}
+
+func resolveSymlinkTarget(bucketRoot *os.Root, p string) (fs.FileInfo, bool) {
+	info, err := bucketRoot.Stat(filepath.FromSlash(p))
+	if err != nil || !info.Mode().IsRegular() {
+		return nil, false
+	}
+	return info, true
 }
 
 func isNotFound(err error) bool {

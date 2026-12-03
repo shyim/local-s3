@@ -331,7 +331,7 @@ func (p *payloadReader) readLine() (string, error) {
 		if err == nil {
 			break
 		}
-		if err == bufio.ErrBufferFull {
+		if errors.Is(err, bufio.ErrBufferFull) {
 			if sb.Len() > 64*1024 {
 				return "", errors.New("chunked stream: line too long")
 			}
