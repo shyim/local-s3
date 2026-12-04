@@ -1,15 +1,30 @@
 package ui
 
 import (
+	"encoding/base64"
 	"fmt"
 	"net/url"
+	"slices"
 	"strings"
 )
+
+const maxCursorHistory = 100
 
 type Crumb struct {
 	Name   string
 	Path   string
 	IsLast bool
+}
+
+type browsePagination struct {
+	Page     int
+	FirstURL string
+	PrevURL  string
+	NextURL  string
+}
+
+func (p browsePagination) Active() bool {
+	return p.PrevURL != "" || p.NextURL != ""
 }
 
 func buildCrumbs(prefix string) []Crumb {
@@ -78,4 +93,85 @@ func browseURL(bucket, prefix string) string {
 
 func objectURL(bucket, key string) string {
 	return bucketURL(bucket) + "/object/" + escapePathSegments(key)
+}
+
+func browsePageURL(bucket, prefix, after string, prevHistory []string) string {
+	base := browseURL(bucket, prefix)
+	if after == "" {
+		return base
+	}
+	q := url.Values{}
+	q.Set("after", after)
+	if encoded := encodeCursorHistory(prevHistory); encoded != "" {
+		q.Set("prev", encoded)
+	}
+	return base + "?" + q.Encode()
+}
+
+func buildPagination(bucket, prefix, after, rawPrev string, isTruncated bool, lastKey string) browsePagination {
+	if after == "" {
+		p := browsePagination{Page: 1}
+		if isTruncated && lastKey != "" {
+			p.NextURL = browsePageURL(bucket, prefix, lastKey, nil)
+		}
+		return p
+	}
+
+	history := decodeCursorHistory(rawPrev)
+	p := browsePagination{
+		Page: len(history) + 2,
+	}
+	if p.Page > 2 {
+		p.FirstURL = browseURL(bucket, prefix)
+	}
+	if len(history) == 0 {
+		p.PrevURL = browseURL(bucket, prefix)
+	} else {
+		p.PrevURL = browsePageURL(bucket, prefix, history[len(history)-1], history[:len(history)-1])
+	}
+
+	if isTruncated && lastKey != "" {
+		nextHistory := append(slices.Clone(history), after)
+		if len(nextHistory) > maxCursorHistory {
+			nextHistory = nextHistory[len(nextHistory)-maxCursorHistory:]
+		}
+		p.NextURL = browsePageURL(bucket, prefix, lastKey, nextHistory)
+	}
+	return p
+}
+
+func encodeCursorHistory(history []string) string {
+	if len(history) == 0 {
+		return ""
+	}
+	encoded := make([]string, 0, len(history))
+	for _, cursor := range history {
+		if cursor == "" {
+			continue
+		}
+		encoded = append(encoded, base64.RawURLEncoding.EncodeToString([]byte(cursor)))
+	}
+	return strings.Join(encoded, ".")
+}
+
+func decodeCursorHistory(raw string) []string {
+	if raw == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ".")
+	if len(parts) > maxCursorHistory {
+		parts = parts[len(parts)-maxCursorHistory:]
+	}
+	history := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if part == "" {
+			continue
+		}
+		b, err := base64.RawURLEncoding.DecodeString(part)
+		if err != nil || len(b) == 0 {
+			return nil
+		}
+		history = append(history, string(b))
+	}
+	return history
 }

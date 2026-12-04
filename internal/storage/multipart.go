@@ -363,31 +363,6 @@ func (s *Storage) lookupUpload(bucket, key, uploadID string) (*multipartUpload, 
 	return u, true
 }
 
-func (s *Storage) commitObject(bucket, key, tmpRel string, size int64, modTime time.Time, etag string) error {
-	s.opMu.Lock()
-	defer s.opMu.Unlock()
-
-	bucketRoot, err := s.openBucket(bucket)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = bucketRoot.Close() }()
-
-	if dir := path.Dir(key); dir != "." {
-		if err := bucketRoot.MkdirAll(filepath.FromSlash(dir), 0o755); err != nil {
-			return err
-		}
-	}
-
-	targetRel := filepath.FromSlash(path.Join(bucket, key))
-	if err := s.root.Rename(tmpRel, targetRel); err != nil {
-		return err
-	}
-
-	s.etagCache.set(bucket, key, size, modTime, etag)
-	return nil
-}
-
 func (s *Storage) abortBucketUploads(bucket string) {
 	s.mpMu.Lock()
 	var victim []*multipartUpload

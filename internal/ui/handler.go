@@ -14,11 +14,20 @@ import (
 	"github.com/shyim/local-s3/internal/storage"
 )
 
-const maxUploadMemory = 32 << 20 // 32 MiB
+const (
+	maxUploadMemory = 32 << 20 // 32 MiB
+	defaultPageSize = 1000
+)
 
 func Register(mux *http.ServeMux, store storage.Store, accounts []auth.Account) {
-	h := &uiHandler{store: store, accounts: accounts}
+	registerHandler(mux, &uiHandler{
+		store:    store,
+		accounts: accounts,
+		pageSize: defaultPageSize,
+	})
+}
 
+func registerHandler(mux *http.ServeMux, h *uiHandler) {
 	mux.HandleFunc("GET /_ui", h.handleIndex)
 	mux.HandleFunc("GET /_ui/bucket/{bucket}", h.handleBucket)
 	mux.HandleFunc("GET /_ui/bucket/{bucket}/browse/{path...}", h.handleBrowse)
@@ -34,6 +43,7 @@ func Register(mux *http.ServeMux, store storage.Store, accounts []auth.Account) 
 type uiHandler struct {
 	store    storage.Store
 	accounts []auth.Account
+	pageSize int
 }
 
 func (h *uiHandler) handleIndex(w http.ResponseWriter, r *http.Request) {
@@ -64,18 +74,27 @@ func (h *uiHandler) handleBrowse(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *uiHandler) renderBrowse(w http.ResponseWriter, r *http.Request, bucket, prefix string) {
+	after := r.URL.Query().Get("after")
+	rawPrev := r.URL.Query().Get("prev")
+	pageSize := h.pageSize
+	if pageSize <= 0 {
+		pageSize = defaultPageSize
+	}
+
 	result, err := h.store.ListObjects(bucket, storage.ListOptions{
-		Prefix:    prefix,
-		Delimiter: "/",
-		MaxKeys:   1000,
-		SkipETag:  true,
+		Prefix:     prefix,
+		Delimiter:  "/",
+		StartAfter: after,
+		MaxKeys:    pageSize,
+		SkipETag:   true,
 	})
 	if err != nil {
 		writeStorageError(w, err)
 		return
 	}
 
-	renderComponent(w, r, browsePage(bucket, prefix, result.Objects, result.CommonPrefixes))
+	pagination := buildPagination(bucket, prefix, after, rawPrev, result.IsTruncated, result.LastKey)
+	renderComponent(w, r, browsePage(bucket, prefix, result.Objects, result.CommonPrefixes, pagination))
 }
 
 func (h *uiHandler) handleDownload(w http.ResponseWriter, r *http.Request) {

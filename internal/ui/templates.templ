@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"strconv"
 	"strings"
 
 	"github.com/shyim/local-s3/internal/auth"
@@ -154,7 +155,7 @@ templ indexPage(buckets []storage.BucketInfo, accounts []auth.Account) {
 	}
 }
 
-templ browsePage(bucket string, prefix string, objects []storage.ObjectInfo, commonPrefixes []string) {
+templ browsePage(bucket string, prefix string, objects []storage.ObjectInfo, commonPrefixes []string, pagination browsePagination) {
 	@layout(bucket) {
 		<div class="mb-4">
 			@breadcrumbs(bucket, prefix)
@@ -240,6 +241,22 @@ templ browsePage(bucket string, prefix string, objects []storage.ObjectInfo, com
 						}
 					</tbody>
 				</table>
+			}
+			if pagination.Active() {
+				<div class="px-6 py-3 bg-gray-50 border-t border-gray-200 flex items-center justify-between">
+					<span class="text-sm text-gray-500">Page { strconv.Itoa(pagination.Page) }</span>
+					<div class="flex items-center gap-2">
+						if pagination.FirstURL != "" {
+							<a href={ templ.URL(pagination.FirstURL) } class="px-3 py-1.5 text-sm font-medium text-gray-700 bg-white border border-gray-300 rounded-lg hover:bg-gray-50">First</a>
+						}
+						if pagination.PrevURL != "" {
+							<a href={ templ.URL(pagination.PrevURL) } class="px-3 py-1.5 text-sm font-medium text-gray-700 bg-white border border-gray-300 rounded-lg hover:bg-gray-50">Previous</a>
+						}
+						if pagination.NextURL != "" {
+							<a href={ templ.URL(pagination.NextURL) } class="px-3 py-1.5 text-sm font-medium text-gray-700 bg-white border border-gray-300 rounded-lg hover:bg-gray-50">Next</a>
+						}
+					</div>
+				</div>
 			}
 		</div>
 		<!-- Upload Modal -->

@@ -2,11 +2,13 @@ package ui
 
 import (
 	"bytes"
+	"html"
 	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -246,4 +248,75 @@ func TestUIUploadFolderAndDelete(t *testing.T) {
 	assert.Equal(t, "/_ui/bucket/my-bucket/browse/my%20dir", delResp.Header().Get("Location"))
 	_, err = store.HeadObject("my-bucket", "my dir/note.txt")
 	assert.ErrorIs(t, err, storage.ErrObjectNotFound)
+}
+
+func extractLinkHref(t *testing.T, body, label string) string {
+	t.Helper()
+	re := regexp.MustCompile(`<a href="([^"]+)"[^>]*>` + regexp.QuoteMeta(label) + `</a>`)
+	m := re.FindStringSubmatch(body)
+	require.Len(t, m, 2, "expected %q link in HTML", label)
+	return html.UnescapeString(m[1])
+}
+
+func TestUIBrowsePagination(t *testing.T) {
+	store, err := storage.New(t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, store.Close()) })
+	require.NoError(t, store.EnsureBucket("my-bucket"))
+
+	// Combined sorted entries at root: ["a.txt", "docs/", "images/", "m.txt", "z.txt"]
+	for _, k := range []string{"a.txt", "docs/1.txt", "images/2.png", "m.txt", "z.txt"} {
+		_, err := store.PutObject("my-bucket", k, strings.NewReader(k))
+		require.NoError(t, err)
+	}
+
+	mux := http.NewServeMux()
+	registerHandler(mux, &uiHandler{store: store, pageSize: 2})
+
+	// Page 1: a.txt, docs/ -> Next only, no Previous/First
+	p1 := httptest.NewRecorder()
+	mux.ServeHTTP(p1, httptest.NewRequest(http.MethodGet, "/_ui/bucket/my-bucket", nil))
+	require.Equal(t, http.StatusOK, p1.Code)
+	b1 := p1.Body.String()
+	assert.Contains(t, b1, "Page 1")
+	assert.Contains(t, b1, "a.txt")
+	assert.Contains(t, b1, "docs")
+	assert.NotContains(t, b1, "images")
+	assert.NotContains(t, b1, ">Previous<")
+	assert.NotContains(t, b1, ">First<")
+	next1 := extractLinkHref(t, b1, "Next")
+
+	// Page 2: images/, m.txt -> Previous (to Page 1) and Next, no First
+	p2 := httptest.NewRecorder()
+	mux.ServeHTTP(p2, httptest.NewRequest(http.MethodGet, next1, nil))
+	require.Equal(t, http.StatusOK, p2.Code)
+	b2 := p2.Body.String()
+	assert.Contains(t, b2, "Page 2")
+	assert.Contains(t, b2, "images")
+	assert.Contains(t, b2, "m.txt")
+	assert.NotContains(t, b2, "a.txt")
+	assert.NotContains(t, b2, "z.txt")
+	assert.NotContains(t, b2, ">First<")
+	prev2 := extractLinkHref(t, b2, "Previous")
+	assert.Equal(t, "/_ui/bucket/my-bucket", prev2)
+	next2 := extractLinkHref(t, b2, "Next")
+
+	// Page 3: z.txt -> First and Previous (to Page 2), no Next
+	p3 := httptest.NewRecorder()
+	mux.ServeHTTP(p3, httptest.NewRequest(http.MethodGet, next2, nil))
+	require.Equal(t, http.StatusOK, p3.Code)
+	b3 := p3.Body.String()
+	assert.Contains(t, b3, "Page 3")
+	assert.Contains(t, b3, "z.txt")
+	assert.NotContains(t, b3, "m.txt")
+	assert.NotContains(t, b3, ">Next<")
+	assert.Equal(t, "/_ui/bucket/my-bucket", extractLinkHref(t, b3, "First"))
+	prev3 := extractLinkHref(t, b3, "Previous")
+	assert.Equal(t, next1, prev3)
+
+	// Malformed prev trail degrades gracefully without error.
+	badPrev := httptest.NewRecorder()
+	mux.ServeHTTP(badPrev, httptest.NewRequest(http.MethodGet, "/_ui/bucket/my-bucket?after=docs/&prev=!!!invalid!!!", nil))
+	require.Equal(t, http.StatusOK, badPrev.Code)
+	assert.Contains(t, badPrev.Body.String(), "Page 2")
 }
