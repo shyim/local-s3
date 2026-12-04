@@ -59,7 +59,8 @@ func main() {
 
 func newMux(store storage.Store, accounts []auth.Account) *http.ServeMux {
 	mux := http.NewServeMux()
-	// UI routes must be registered before the S3 catch-all.
+	// Internal routes (/_*) must be registered before the S3 catch-all.
+	mux.HandleFunc("GET /_healthz", handleHealthz)
 	ui.Register(mux, store, accounts)
 	mux.Handle("/", s3.NewHandler(store, auth.NewAuthenticator(accounts)))
 	return mux
@@ -86,7 +87,7 @@ func run(ctx context.Context, cfg serverConfig, logger *slog.Logger) error {
 
 	srv := &http.Server{
 		Addr:              cfg.addr,
-		Handler:           newMux(store, cfg.accounts),
+		Handler:           withMiddleware(newMux(store, cfg.accounts), logger),
 		ReadHeaderTimeout: readHeaderTimeout,
 		IdleTimeout:       idleTimeout,
 	}

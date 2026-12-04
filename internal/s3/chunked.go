@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"hash"
@@ -26,6 +27,10 @@ var ErrBadDigest = errors.New("checksum mismatch")
 // ErrIncompleteBody is returned when the decoded payload size does not match
 // the x-amz-decoded-content-length the client declared.
 var ErrIncompleteBody = errors.New("incomplete body")
+
+// ErrContentSHA256Mismatch is returned when a plain PutObject request declares a
+// hex X-Amz-Content-Sha256 header that does not match the payload bytes.
+var ErrContentSHA256Mismatch = errors.New("x-amz-content-sha256 mismatch")
 
 var (
 	// crc32CastagnoliTable is precomputed once for CRC-32C checksums.
@@ -103,11 +108,12 @@ type payloadReader struct {
 	decoded    int64
 	done       bool
 	err        error
-	hashes     map[string]hash.Hash
-	expect     map[string]string   // algorithm -> expected base64 checksum
-	required   map[string]struct{} // declared checksum trailers yet to be read
-	respAlgo   string
-	respSum    string
+	hashes              map[string]hash.Hash
+	expect              map[string]string   // algorithm -> expected base64 checksum
+	required            map[string]struct{} // declared checksum trailers yet to be read
+	expectContentSHA256 string              // optional lowercase hex SHA-256 from X-Amz-Content-Sha256
+	respAlgo            string
+	respSum             string
 }
 
 func newPayloadReader(r *http.Request) *payloadReader {
@@ -155,6 +161,15 @@ func newPayloadReader(r *http.Request) *payloadReader {
 				}
 			}
 		}
+	} else if contentSHA := strings.TrimSpace(r.Header.Get("X-Amz-Content-Sha256")); contentSHA != "" &&
+		contentSHA != "UNSIGNED-PAYLOAD" &&
+		!strings.HasPrefix(contentSHA, "STREAMING-") {
+		raw, err := hex.DecodeString(contentSHA)
+		if err != nil || len(raw) != sha256.Size {
+			p.err = fmt.Errorf("%w: invalid x-amz-content-sha256", ErrContentSHA256Mismatch)
+			return p
+		}
+		p.expectContentSHA256 = strings.ToLower(contentSHA)
 	}
 
 	p.initHashers()
@@ -162,7 +177,7 @@ func newPayloadReader(r *http.Request) *payloadReader {
 }
 
 // initHashers allocates only the hashers that can actually be verified:
-//   - Plain uploads: only algorithms sent via x-amz-checksum-* headers (none in the common case).
+//   - Plain uploads: only algorithms sent via x-amz-checksum-* headers or hex X-Amz-Content-Sha256.
 //   - Chunked uploads with X-Amz-Trailer: only declared trailer + header algorithms.
 //   - Chunked uploads without X-Amz-Trailer: all supported algorithms, since any trailer may appear.
 func (p *payloadReader) initHashers() {
@@ -175,6 +190,9 @@ func (p *payloadReader) initHashers() {
 	}
 
 	needed := len(p.expect) + len(p.required)
+	if p.expectContentSHA256 != "" {
+		needed++
+	}
 	if needed == 0 {
 		return
 	}
@@ -185,6 +203,11 @@ func (p *payloadReader) initHashers() {
 	for algo := range p.required {
 		if _, exists := p.hashes[algo]; !exists {
 			p.hashes[algo] = checksumAlgorithms[algo].newHash()
+		}
+	}
+	if p.expectContentSHA256 != "" {
+		if _, exists := p.hashes["sha256"]; !exists {
+			p.hashes["sha256"] = checksumAlgorithms["sha256"].newHash()
 		}
 	}
 }
@@ -285,6 +308,12 @@ func (p *payloadReader) finish() error {
 		}
 		slices.Sort(missing)
 		return fmt.Errorf("%w: missing x-amz-checksum-%s trailer", ErrBadDigest, missing[0])
+	}
+	if p.expectContentSHA256 != "" {
+		actual := hex.EncodeToString(p.hashes["sha256"].Sum(nil))
+		if actual != p.expectContentSHA256 {
+			return fmt.Errorf("%w: client sent %s, payload hashes to %s", ErrContentSHA256Mismatch, p.expectContentSHA256, actual)
+		}
 	}
 	if len(p.expect) == 0 {
 		return nil

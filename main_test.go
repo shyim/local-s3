@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"log/slog"
@@ -90,4 +91,44 @@ func TestRunStartupBucketsAndGracefulShutdown(t *testing.T) {
 	}, logger)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, storage.ErrInvalidBucket)
+}
+
+func TestHealthzAndMiddleware(t *testing.T) {
+	store, err := storage.New(t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, store.Close()) })
+
+	// /_healthz works unauthenticated even when S3 accounts are configured.
+	mux := newMux(store, []auth.Account{
+		{Name: "admin", AccessKeyID: "ak", SecretAccessKey: "sk"},
+	})
+	resp := httptest.NewRecorder()
+	mux.ServeHTTP(resp, httptest.NewRequest(http.MethodGet, "/_healthz", nil))
+	require.Equal(t, http.StatusOK, resp.Code)
+	assert.Equal(t, "ok\n", resp.Body.String())
+
+	headResp := httptest.NewRecorder()
+	mux.ServeHTTP(headResp, httptest.NewRequest(http.MethodHead, "/_healthz", nil))
+	assert.Equal(t, http.StatusOK, headResp.Code)
+
+	// Panic recovery returns 500 and logs structured output.
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	panicking := withMiddleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		panic("boom")
+	}), logger)
+
+	rec := httptest.NewRecorder()
+	panicking.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/boom", nil))
+	assert.Equal(t, http.StatusInternalServerError, rec.Code)
+	assert.Contains(t, logs.String(), "panic recovered")
+	assert.Contains(t, logs.String(), "status=500")
+
+	// http.ErrAbortHandler must propagate per net/http contract.
+	aborting := withMiddleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		panic(http.ErrAbortHandler)
+	}), logger)
+	assert.PanicsWithValue(t, http.ErrAbortHandler, func() {
+		aborting.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/abort", nil))
+	})
 }

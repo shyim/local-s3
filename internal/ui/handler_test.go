@@ -103,11 +103,12 @@ func TestUIBrowseAndDownload(t *testing.T) {
 	require.Equal(t, http.StatusOK, resp.Code)
 	assert.Contains(t, resp.Body.String(), `/_ui/bucket/my-bucket/browse/my%20dir`)
 
-	// Nested browse view links to UI download endpoint with escaped key
+	// Nested browse view links to UI download endpoint with escaped key and safe target attributes
 	resp = httptest.NewRecorder()
 	mux.ServeHTTP(resp, httptest.NewRequest(http.MethodGet, "/_ui/bucket/my-bucket/browse/my%20dir", nil))
 	require.Equal(t, http.StatusOK, resp.Code)
 	assert.Contains(t, resp.Body.String(), `/_ui/bucket/my-bucket/object/my%20dir/hello%20%231.txt`)
+	assert.Contains(t, resp.Body.String(), `rel="noopener noreferrer"`)
 
 	// Download object directly via UI endpoint
 	dlResp := httptest.NewRecorder()
@@ -116,6 +117,7 @@ func TestUIBrowseAndDownload(t *testing.T) {
 	assert.Equal(t, "hello from ui", dlResp.Body.String())
 	assert.Equal(t, "text/plain", dlResp.Header().Get("Content-Type"))
 	assert.Equal(t, "nosniff", dlResp.Header().Get("X-Content-Type-Options"))
+	assert.Equal(t, "sandbox", dlResp.Header().Get("Content-Security-Policy"))
 
 	// Range download via UI endpoint returns 206 Partial Content
 	rangeReq := httptest.NewRequest(http.MethodGet, "/_ui/bucket/my-bucket/object/my%20dir/hello%20%231.txt", nil)

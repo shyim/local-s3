@@ -16,11 +16,15 @@ import (
 	"github.com/shyim/local-s3/internal/storage"
 )
 
-const maxDeleteObjects = 1000
+const (
+	maxDeleteObjects     = 1000
+	maxDeleteObjectsBody = 2 << 20 // 2 MiB
+)
 
 var (
 	errMalformedXML   = errors.New("malformed XML")
 	errTooManyObjects = errors.New("too many objects")
+	errBodyTooLarge   = errors.New("request body too large")
 )
 
 func (h *Handler) handleGetObject(w http.ResponseWriter, r *http.Request, bucket, key string) {
@@ -114,6 +118,8 @@ func (h *Handler) handlePutObject(w http.ResponseWriter, r *http.Request, accoun
 		switch {
 		case errors.Is(err, ErrBadDigest):
 			writeError(w, r, http.StatusBadRequest, "BadDigest", err.Error())
+		case errors.Is(err, ErrContentSHA256Mismatch):
+			writeError(w, r, http.StatusBadRequest, "XAmzContentSHA256Mismatch", "The provided 'x-amz-content-sha256' header does not match what was computed.")
 		case errors.Is(err, ErrIncompleteBody):
 			writeError(w, r, http.StatusBadRequest, "IncompleteBody", err.Error())
 		case errors.Is(err, storage.ErrInvalidBucket),
@@ -229,13 +235,16 @@ func (h *Handler) handleDeleteObjects(w http.ResponseWriter, r *http.Request, ac
 		return
 	}
 
-	keys, quiet, err := parseDeleteObjectsRequest(r.Body)
+	keys, quiet, err := parseDeleteObjectsRequest(http.MaxBytesReader(w, r.Body, maxDeleteObjectsBody))
 	if err != nil {
-		if errors.Is(err, errTooManyObjects) {
+		switch {
+		case errors.Is(err, errBodyTooLarge):
+			writeError(w, r, http.StatusBadRequest, "MaxMessageLengthExceeded", "Your request was too big")
+		case errors.Is(err, errTooManyObjects):
 			writeError(w, r, http.StatusBadRequest, "InvalidRequest", "You can't delete more than 1000 objects in a single request")
-			return
+		default:
+			writeError(w, r, http.StatusBadRequest, "MalformedXML", "The XML you provided was not well-formed or did not validate against our published schema")
 		}
-		writeError(w, r, http.StatusBadRequest, "MalformedXML", "The XML you provided was not well-formed or did not validate against our published schema")
 		return
 	}
 
@@ -265,7 +274,7 @@ func parseDeleteObjectsRequest(r io.Reader) (keys []string, quiet bool, err erro
 	for {
 		token, err := decoder.Token()
 		if err != nil {
-			return nil, false, errMalformedXML
+			return nil, false, classifyXMLReadError(err)
 		}
 		if start, ok := token.(xml.StartElement); ok {
 			root = start
@@ -279,7 +288,7 @@ func parseDeleteObjectsRequest(r io.Reader) (keys []string, quiet bool, err erro
 	for {
 		token, err := decoder.Token()
 		if err != nil {
-			return nil, false, errMalformedXML
+			return nil, false, classifyXMLReadError(err)
 		}
 		switch tok := token.(type) {
 		case xml.StartElement:
@@ -289,17 +298,20 @@ func parseDeleteObjectsRequest(r io.Reader) (keys []string, quiet bool, err erro
 					return nil, false, errTooManyObjects
 				}
 				var obj deleteObject
-				if err := decoder.DecodeElement(&obj, &tok); err != nil || obj.Key == "" {
+				if err := decoder.DecodeElement(&obj, &tok); err != nil {
+					return nil, false, classifyXMLReadError(err)
+				}
+				if obj.Key == "" {
 					return nil, false, errMalformedXML
 				}
 				keys = append(keys, obj.Key)
 			case "Quiet":
 				if err := decoder.DecodeElement(&quiet, &tok); err != nil {
-					return nil, false, errMalformedXML
+					return nil, false, classifyXMLReadError(err)
 				}
 			default:
 				if err := decoder.Skip(); err != nil {
-					return nil, false, errMalformedXML
+					return nil, false, classifyXMLReadError(err)
 				}
 			}
 		case xml.EndElement:
@@ -311,4 +323,12 @@ func parseDeleteObjectsRequest(r io.Reader) (keys []string, quiet bool, err erro
 			}
 		}
 	}
+}
+
+func classifyXMLReadError(err error) error {
+	var maxBytesErr *http.MaxBytesError
+	if errors.As(err, &maxBytesErr) {
+		return errBodyTooLarge
+	}
+	return errMalformedXML
 }

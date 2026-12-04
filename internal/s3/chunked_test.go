@@ -3,6 +3,7 @@ package s3
 import (
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"hash/crc64"
@@ -261,5 +262,53 @@ func TestPayloadReaderSelectiveHasherAllocation(t *testing.T) {
 		_, err := io.ReadAll(p)
 		require.Error(t, err)
 		assert.ErrorIs(t, err, ErrBadDigest)
+	})
+}
+
+func TestPayloadReaderContentSHA256(t *testing.T) {
+	content := "signed payload body"
+	sum := sha256.Sum256([]byte(content))
+	hexSum := hex.EncodeToString(sum[:])
+
+	t.Run("matching hex X-Amz-Content-Sha256 succeeds without checksum echo", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPut, "/bucket/key", strings.NewReader(content))
+		req.Header.Set("X-Amz-Content-Sha256", strings.ToUpper(hexSum))
+
+		p := newPayloadReader(req)
+		assert.Len(t, p.hashes, 1)
+		got, err := io.ReadAll(p)
+		require.NoError(t, err)
+		assert.Equal(t, content, string(got))
+		algo, _ := p.ChecksumHeader()
+		assert.Empty(t, algo)
+	})
+
+	t.Run("mismatched hex X-Amz-Content-Sha256 fails with ErrContentSHA256Mismatch", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPut, "/bucket/key", strings.NewReader("tampered"))
+		req.Header.Set("X-Amz-Content-Sha256", hexSum)
+
+		p := newPayloadReader(req)
+		_, err := io.ReadAll(p)
+		assert.ErrorIs(t, err, ErrContentSHA256Mismatch)
+	})
+
+	t.Run("malformed X-Amz-Content-Sha256 fails with ErrContentSHA256Mismatch", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPut, "/bucket/key", strings.NewReader(content))
+		req.Header.Set("X-Amz-Content-Sha256", "not-a-valid-sha256")
+
+		p := newPayloadReader(req)
+		_, err := io.ReadAll(p)
+		assert.ErrorIs(t, err, ErrContentSHA256Mismatch)
+	})
+
+	t.Run("UNSIGNED-PAYLOAD allocates no hashers", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPut, "/bucket/key", strings.NewReader(content))
+		req.Header.Set("X-Amz-Content-Sha256", "UNSIGNED-PAYLOAD")
+
+		p := newPayloadReader(req)
+		assert.Empty(t, p.hashes)
+		got, err := io.ReadAll(p)
+		require.NoError(t, err)
+		assert.Equal(t, content, string(got))
 	})
 }

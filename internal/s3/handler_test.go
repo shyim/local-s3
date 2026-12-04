@@ -274,3 +274,30 @@ func TestParseCopySourceAndHandlerCopyErrors(t *testing.T) {
 	_, err = store.HeadObject("allowed", "stolen.txt")
 	assert.ErrorIs(t, err, storage.ErrObjectNotFound)
 }
+
+func TestHandlerPayloadHardening(t *testing.T) {
+	store := newTestStore(t)
+	require.NoError(t, store.EnsureBucket("test-bucket"))
+	h := NewHandler(store, nil)
+
+	t.Run("PutObject rejects mismatched X-Amz-Content-Sha256", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPut, "/test-bucket/bad-sha.txt", strings.NewReader("actual"))
+		req.Header.Set("X-Amz-Content-Sha256", strings.Repeat("0", 64))
+		resp := httptest.NewRecorder()
+		h.ServeHTTP(resp, req)
+		assert.Equal(t, http.StatusBadRequest, resp.Code)
+		assert.Contains(t, resp.Body.String(), "<Code>XAmzContentSHA256Mismatch</Code>")
+
+		_, err := store.HeadObject("test-bucket", "bad-sha.txt")
+		assert.ErrorIs(t, err, storage.ErrObjectNotFound)
+	})
+
+	t.Run("DeleteObjects rejects oversized XML body", func(t *testing.T) {
+		oversized := "<Delete><Object><Key>" + strings.Repeat("a", maxDeleteObjectsBody+1024) + "</Key></Object></Delete>"
+		req := httptest.NewRequest(http.MethodPost, "/test-bucket?delete", strings.NewReader(oversized))
+		resp := httptest.NewRecorder()
+		h.ServeHTTP(resp, req)
+		assert.Equal(t, http.StatusBadRequest, resp.Code)
+		assert.Contains(t, resp.Body.String(), "<Code>MaxMessageLengthExceeded</Code>")
+	})
+}

@@ -20,6 +20,7 @@ If you need production durability, replication, or scalability, use one of the a
 - **Filesystem-backed storage** -- no database required
 - **Environment-based configuration** for accounts, bucket access, and permissions
 - **Web UI** at `/_ui` for browsing buckets and objects, uploading files, and managing folders
+- **Health endpoint** at `/_healthz` for Docker/CI readiness checks
 
 ## Quick Start
 

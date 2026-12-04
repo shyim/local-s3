@@ -92,6 +92,7 @@ func (h *uiHandler) handleDownload(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", info.ContentType)
 	w.Header().Set("ETag", fmt.Sprintf("\"%s\"", info.ETag))
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "sandbox")
 	http.ServeContent(w, r, "", info.LastModified, reader)
 }
 
