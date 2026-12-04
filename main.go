@@ -31,6 +31,7 @@ type serverConfig struct {
 	dataDir  string
 	buckets  []string
 	accounts []auth.Account
+	cors     s3.CORSConfig
 }
 
 func main() {
@@ -46,6 +47,7 @@ func main() {
 		dataDir:  *dataDir,
 		buckets:  parseBucketList(os.Getenv("S3_BUCKETS")),
 		accounts: auth.LoadFromEnv(),
+		cors:     s3.LoadCORSFromEnv(),
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -57,12 +59,12 @@ func main() {
 	}
 }
 
-func newMux(store storage.Store, accounts []auth.Account) *http.ServeMux {
+func newMux(store storage.Store, accounts []auth.Account, s3Opts ...s3.Option) *http.ServeMux {
 	mux := http.NewServeMux()
 	// Internal routes (/_*) must be registered before the S3 catch-all.
 	mux.HandleFunc("GET /_healthz", handleHealthz)
 	ui.Register(mux, store, accounts)
-	mux.Handle("/", s3.NewHandler(store, auth.NewAuthenticator(accounts)))
+	mux.Handle("/", s3.NewHandler(store, auth.NewAuthenticator(accounts), s3Opts...))
 	return mux
 }
 
@@ -87,7 +89,7 @@ func run(ctx context.Context, cfg serverConfig, logger *slog.Logger) error {
 
 	srv := &http.Server{
 		Addr:              cfg.addr,
-		Handler:           withMiddleware(newMux(store, cfg.accounts), logger),
+		Handler:           withMiddleware(newMux(store, cfg.accounts, s3.WithCORS(cfg.cors)), logger),
 		ReadHeaderTimeout: readHeaderTimeout,
 		IdleTimeout:       idleTimeout,
 	}
@@ -96,6 +98,7 @@ func run(ctx context.Context, cfg serverConfig, logger *slog.Logger) error {
 		"addr", ln.Addr().String(),
 		"data_dir", cfg.dataDir,
 		"accounts", len(cfg.accounts),
+		"cors_origins", cfg.cors.AllowedOrigins,
 	)
 	for _, a := range cfg.accounts {
 		logger.Info("configured account",

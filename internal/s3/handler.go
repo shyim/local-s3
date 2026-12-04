@@ -8,18 +8,39 @@ import (
 	"github.com/shyim/local-s3/internal/storage"
 )
 
+// Option configures an S3 Handler.
+type Option func(*Handler)
+
+// WithCORS enables Cross-Origin Resource Sharing on the S3 API handler.
+func WithCORS(cfg CORSConfig) Option {
+	return func(h *Handler) {
+		h.cors = newCORSPolicy(cfg)
+	}
+}
+
 // Handler serves S3-compatible path-style HTTP requests.
 type Handler struct {
 	store storage.Store
 	auth  *auth.Authenticator
+	cors  *corsPolicy
 }
 
 // NewHandler creates an S3 HTTP handler backed by store and authenticator.
-func NewHandler(store storage.Store, authenticator *auth.Authenticator) *Handler {
-	return &Handler{store: store, auth: authenticator}
+func NewHandler(store storage.Store, authenticator *auth.Authenticator, opts ...Option) *Handler {
+	h := &Handler{store: store, auth: authenticator}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(h)
+		}
+	}
+	return h
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if h.cors.apply(w, r) {
+		return
+	}
+
 	account, ok := h.auth.Authenticate(r)
 	if !ok {
 		writeError(w, r, http.StatusForbidden, "AccessDenied", "Access Denied")

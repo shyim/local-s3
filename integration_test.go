@@ -1305,3 +1305,94 @@ func TestMultipartUploadSDK(t *testing.T) {
 	})
 	assertAPIErrorCode(t, err, "NoSuchUpload")
 }
+
+func TestPresignedBrowserCORSFlow(t *testing.T) {
+	store, err := storage.New(t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, store.Close()) })
+	require.NoError(t, store.EnsureBucket("uploads"))
+
+	account := auth.Account{
+		Name:            "app",
+		AccessKeyID:     testAccessKey,
+		SecretAccessKey: testSecretKey,
+	}
+	srv := httptest.NewServer(newMux(store, []auth.Account{account}, s3handler.WithCORS(s3handler.CORSConfig{
+		AllowedOrigins: []string{"http://localhost:*"},
+	})))
+	t.Cleanup(srv.Close)
+
+	ctx := t.Context()
+	cfg, err := config.LoadDefaultConfig(ctx,
+		config.WithRegion("us-east-1"),
+		config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(testAccessKey, testSecretKey, "")),
+	)
+	require.NoError(t, err)
+	client := s3.NewFromConfig(cfg, func(o *s3.Options) {
+		o.BaseEndpoint = aws.String(srv.URL)
+		o.UsePathStyle = true
+	})
+	presign := s3.NewPresignClient(client)
+
+	putURL, err := presign.PresignPutObject(ctx, &s3.PutObjectInput{
+		Bucket: aws.String("uploads"),
+		Key:    aws.String("avatar.txt"),
+	})
+	require.NoError(t, err)
+
+	const origin = "http://localhost:5173"
+
+	// 1. Browser OPTIONS preflight (unauthenticated)
+	preReq, err := http.NewRequestWithContext(ctx, http.MethodOptions, putURL.URL, nil)
+	require.NoError(t, err)
+	preReq.Header.Set("Origin", origin)
+	preReq.Header.Set("Access-Control-Request-Method", http.MethodPut)
+	preReq.Header.Set("Access-Control-Request-Headers", "content-type")
+	preResp, err := http.DefaultClient.Do(preReq)
+	require.NoError(t, err)
+	defer func() { _ = preResp.Body.Close() }()
+	require.Equal(t, http.StatusNoContent, preResp.StatusCode)
+	assert.Equal(t, origin, preResp.Header.Get("Access-Control-Allow-Origin"))
+	assert.Equal(t, "content-type", preResp.Header.Get("Access-Control-Allow-Headers"))
+
+	// 2. Browser presigned PUT with Origin
+	putReq, err := http.NewRequestWithContext(ctx, http.MethodPut, putURL.URL, strings.NewReader("browser upload"))
+	require.NoError(t, err)
+	putReq.Header.Set("Origin", origin)
+	putReq.Header.Set("Content-Type", "text/plain")
+	putResp, err := http.DefaultClient.Do(putReq)
+	require.NoError(t, err)
+	defer func() { _ = putResp.Body.Close() }()
+	require.Equal(t, http.StatusOK, putResp.StatusCode)
+	assert.Equal(t, origin, putResp.Header.Get("Access-Control-Allow-Origin"))
+	assert.Contains(t, putResp.Header.Get("Access-Control-Expose-Headers"), "ETag")
+	assert.NotEmpty(t, putResp.Header.Get("ETag"))
+
+	// 3. Browser presigned GET with Origin
+	getURL, err := presign.PresignGetObject(ctx, &s3.GetObjectInput{
+		Bucket: aws.String("uploads"),
+		Key:    aws.String("avatar.txt"),
+	})
+	require.NoError(t, err)
+	getReq, err := http.NewRequestWithContext(ctx, http.MethodGet, getURL.URL, nil)
+	require.NoError(t, err)
+	getReq.Header.Set("Origin", origin)
+	getResp, err := http.DefaultClient.Do(getReq)
+	require.NoError(t, err)
+	defer func() { _ = getResp.Body.Close() }()
+	require.Equal(t, http.StatusOK, getResp.StatusCode)
+	assert.Equal(t, origin, getResp.Header.Get("Access-Control-Allow-Origin"))
+	body, err := io.ReadAll(getResp.Body)
+	require.NoError(t, err)
+	assert.Equal(t, "browser upload", string(body))
+
+	// 4. Web UI must NOT receive S3 CORS headers.
+	uiReq, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/_ui", nil)
+	require.NoError(t, err)
+	uiReq.Header.Set("Origin", origin)
+	uiResp, err := http.DefaultClient.Do(uiReq)
+	require.NoError(t, err)
+	defer func() { _ = uiResp.Body.Close() }()
+	require.Equal(t, http.StatusOK, uiResp.StatusCode)
+	assert.Empty(t, uiResp.Header.Get("Access-Control-Allow-Origin"))
+}

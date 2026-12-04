@@ -68,6 +68,19 @@ All configuration is done through environment variables or CLI flags.
 | `S3_DATA_DIR` | `-data` | `./data` | Directory for stored objects |
 | `S3_BUCKETS` | - | - | Comma-separated buckets to create on startup |
 
+### CORS
+
+CORS is disabled by default and applies only to S3 API endpoints (never to `/_ui`). Configure it via environment variables for browser-based presigned uploads and downloads:
+
+| Variable | Default | Description |
+|---|---|---|
+| `S3_CORS_ALLOWED_ORIGINS` | - | Comma-separated allowed origins (`*`, exact origins, or single-wildcard patterns like `http://localhost:*`, `https://*.example.com`) |
+| `S3_CORS_ALLOWED_METHODS` | `GET,PUT,POST,DELETE,HEAD` | Comma-separated allowed HTTP methods |
+| `S3_CORS_ALLOWED_HEADERS` | `*` | Comma-separated allowed request headers |
+| `S3_CORS_EXPOSE_HEADERS` | `ETag,Content-Length,...` | Comma-separated response headers exposed to browser JS |
+| `S3_CORS_MAX_AGE` | `3600` | Preflight cache duration in seconds |
+| `S3_CORS_ALLOW_CREDENTIALS` | `false` | Set `Access-Control-Allow-Credentials: true` (echoes matched origin) |
+
 ### Accounts
 
 Accounts are configured with environment variables following this pattern:
