@@ -117,6 +117,11 @@ If no accounts are configured, the server allows unauthenticated access.
 | HeadObject | `HEAD /<bucket>/<key>` | |
 | DeleteObject | `DELETE /<bucket>/<key>` | |
 | DeleteObjects | `POST /<bucket>?delete` | |
+| CreateMultipartUpload | `POST /<bucket>/<key>?uploads` | |
+| UploadPart | `PUT /<bucket>/<key>?partNumber=...&uploadId=...` | |
+| CompleteMultipartUpload | `POST /<bucket>/<key>?uploadId=...` | |
+| AbortMultipartUpload | `DELETE /<bucket>/<key>?uploadId=...` | |
+| ListParts | `GET /<bucket>/<key>?uploadId=...` | |
 | Presigned GetObject | `GET /<bucket>/<key>?X-Amz-Algorithm=...` | |
 | Presigned PutObject | `PUT /<bucket>/<key>?X-Amz-Algorithm=...` | |
 

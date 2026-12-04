@@ -95,6 +95,44 @@ type xmlCopyObjectResult struct {
 	LastModified string   `xml:"LastModified"`
 }
 
+type xmlInitiateMultipartUploadResult struct {
+	XMLName  xml.Name `xml:"InitiateMultipartUploadResult"`
+	Xmlns    string   `xml:"xmlns,attr"`
+	Bucket   string   `xml:"Bucket"`
+	Key      string   `xml:"Key"`
+	UploadID string   `xml:"UploadId"`
+}
+
+type xmlCompleteMultipartUploadResult struct {
+	XMLName  xml.Name `xml:"CompleteMultipartUploadResult"`
+	Xmlns    string   `xml:"xmlns,attr"`
+	Location string   `xml:"Location"`
+	Bucket   string   `xml:"Bucket"`
+	Key      string   `xml:"Key"`
+	ETag     string   `xml:"ETag"`
+}
+
+type xmlPart struct {
+	PartNumber   int    `xml:"PartNumber"`
+	LastModified string `xml:"LastModified"`
+	ETag         string `xml:"ETag"`
+	Size         int64  `xml:"Size"`
+}
+
+type xmlListPartsResult struct {
+	XMLName              xml.Name  `xml:"ListPartsResult"`
+	Xmlns                string    `xml:"xmlns,attr"`
+	Bucket               string    `xml:"Bucket"`
+	Key                  string    `xml:"Key"`
+	UploadID             string    `xml:"UploadId"`
+	StorageClass         string    `xml:"StorageClass"`
+	PartNumberMarker     int       `xml:"PartNumberMarker"`
+	NextPartNumberMarker int       `xml:"NextPartNumberMarker"`
+	MaxParts             int       `xml:"MaxParts"`
+	IsTruncated          bool      `xml:"IsTruncated"`
+	Parts                []xmlPart `xml:"Part"`
+}
+
 func writeXMLResponse(w http.ResponseWriter, status int, v any) {
 	var buf bytes.Buffer
 	buf.WriteString(xml.Header)
@@ -138,6 +176,14 @@ func mapStorageError(err error) (status int, code, message string) {
 		return http.StatusConflict, "BucketNotEmpty", "The bucket you tried to delete is not empty"
 	case errors.Is(err, storage.ErrObjectNotFound):
 		return http.StatusNotFound, "NoSuchKey", "The specified key does not exist"
+	case errors.Is(err, storage.ErrUploadNotFound):
+		return http.StatusNotFound, "NoSuchUpload", "The specified upload does not exist"
+	case errors.Is(err, storage.ErrInvalidPartNumber):
+		return http.StatusBadRequest, "InvalidArgument", "Part number must be an integer between 1 and 10000, inclusive"
+	case errors.Is(err, storage.ErrInvalidPart):
+		return http.StatusBadRequest, "InvalidPart", "One or more of the specified parts could not be found or did not match the ETag"
+	case errors.Is(err, storage.ErrInvalidPartOrder):
+		return http.StatusBadRequest, "InvalidPartOrder", "The list of parts was not in ascending order"
 	default:
 		return http.StatusInternalServerError, "InternalError", err.Error()
 	}

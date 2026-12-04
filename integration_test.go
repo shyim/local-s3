@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1166,4 +1167,141 @@ func TestCopyObjectSDK(t *testing.T) {
 		CopySource: aws.String("forbidden-bucket/secret.txt"),
 	})
 	assertAPIErrorCode(t, err, "AccessDenied")
+}
+
+func TestMultipartUploadSDK(t *testing.T) {
+	client := setupTestServer(t)
+	ctx := t.Context()
+
+	_, err := client.CreateBucket(ctx, &s3.CreateBucketInput{
+		Bucket: aws.String("test-bucket"),
+	})
+	require.NoError(t, err)
+
+	// Initiate multipart upload
+	createOut, err := client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
+		Bucket: aws.String("test-bucket"),
+		Key:    aws.String("uploads/archive.bin"),
+	})
+	require.NoError(t, err)
+	uploadID := aws.ToString(createOut.UploadId)
+	require.NotEmpty(t, uploadID)
+
+	// Upload 3 parts concurrently
+	partPayloads := []string{
+		strings.Repeat("A", 1024),
+		strings.Repeat("B", 2048),
+		strings.Repeat("C", 512),
+	}
+	completed := make([]types.CompletedPart, len(partPayloads))
+	var wg sync.WaitGroup
+	for i, payload := range partPayloads {
+		wg.Add(1)
+		go func(idx int, data string) {
+			defer wg.Done()
+			partNum := int32(idx + 1)
+			upOut, upErr := client.UploadPart(ctx, &s3.UploadPartInput{
+				Bucket:     aws.String("test-bucket"),
+				Key:        aws.String("uploads/archive.bin"),
+				UploadId:   aws.String(uploadID),
+				PartNumber: aws.Int32(partNum),
+				Body:       strings.NewReader(data),
+			})
+			require.NoError(t, upErr)
+			completed[idx] = types.CompletedPart{
+				PartNumber: aws.Int32(partNum),
+				ETag:       upOut.ETag,
+			}
+		}(i, payload)
+	}
+	wg.Wait()
+
+	// ListParts with pagination (max-parts=2)
+	page1, err := client.ListParts(ctx, &s3.ListPartsInput{
+		Bucket:   aws.String("test-bucket"),
+		Key:      aws.String("uploads/archive.bin"),
+		UploadId: aws.String(uploadID),
+		MaxParts: aws.Int32(2),
+	})
+	require.NoError(t, err)
+	assert.True(t, aws.ToBool(page1.IsTruncated))
+	require.Len(t, page1.Parts, 2)
+	assert.Equal(t, int32(1), aws.ToInt32(page1.Parts[0].PartNumber))
+	assert.Equal(t, int32(2), aws.ToInt32(page1.Parts[1].PartNumber))
+
+	page2, err := client.ListParts(ctx, &s3.ListPartsInput{
+		Bucket:           aws.String("test-bucket"),
+		Key:              aws.String("uploads/archive.bin"),
+		UploadId:         aws.String(uploadID),
+		PartNumberMarker: page1.NextPartNumberMarker,
+	})
+	require.NoError(t, err)
+	assert.False(t, aws.ToBool(page2.IsTruncated))
+	require.Len(t, page2.Parts, 1)
+	assert.Equal(t, int32(3), aws.ToInt32(page2.Parts[0].PartNumber))
+
+	// InvalidPartOrder fails cleanly without closing the upload
+	_, err = client.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
+		Bucket:   aws.String("test-bucket"),
+		Key:      aws.String("uploads/archive.bin"),
+		UploadId: aws.String(uploadID),
+		MultipartUpload: &types.CompletedMultipartUpload{
+			Parts: []types.CompletedPart{completed[1], completed[0]},
+		},
+	})
+	assertAPIErrorCode(t, err, "InvalidPartOrder")
+
+	// Complete multipart upload
+	compOut, err := client.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
+		Bucket:   aws.String("test-bucket"),
+		Key:      aws.String("uploads/archive.bin"),
+		UploadId: aws.String(uploadID),
+		MultipartUpload: &types.CompletedMultipartUpload{
+			Parts: completed,
+		},
+	})
+	require.NoError(t, err)
+	assert.True(t, strings.HasSuffix(strings.Trim(aws.ToString(compOut.ETag), `"`), "-3"))
+
+	// Download and verify exact concatenated payload
+	getOut, err := client.GetObject(ctx, &s3.GetObjectInput{
+		Bucket: aws.String("test-bucket"),
+		Key:    aws.String("uploads/archive.bin"),
+	})
+	require.NoError(t, err)
+	defer func() { _ = getOut.Body.Close() }()
+	gotBytes, err := io.ReadAll(getOut.Body)
+	require.NoError(t, err)
+	assert.Equal(t, strings.Join(partPayloads, ""), string(gotBytes))
+	assert.Equal(t, aws.ToString(compOut.ETag), aws.ToString(getOut.ETag))
+
+	// AbortMultipartUpload flow and NoSuchUpload check
+	aborted, err := client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
+		Bucket: aws.String("test-bucket"),
+		Key:    aws.String("uploads/cancelled.bin"),
+	})
+	require.NoError(t, err)
+
+	_, err = client.UploadPart(ctx, &s3.UploadPartInput{
+		Bucket:     aws.String("test-bucket"),
+		Key:        aws.String("uploads/cancelled.bin"),
+		UploadId:   aborted.UploadId,
+		PartNumber: aws.Int32(1),
+		Body:       strings.NewReader("temporary"),
+	})
+	require.NoError(t, err)
+
+	_, err = client.AbortMultipartUpload(ctx, &s3.AbortMultipartUploadInput{
+		Bucket:   aws.String("test-bucket"),
+		Key:      aws.String("uploads/cancelled.bin"),
+		UploadId: aborted.UploadId,
+	})
+	require.NoError(t, err)
+
+	_, err = client.ListParts(ctx, &s3.ListPartsInput{
+		Bucket:   aws.String("test-bucket"),
+		Key:      aws.String("uploads/cancelled.bin"),
+		UploadId: aborted.UploadId,
+	})
+	assertAPIErrorCode(t, err, "NoSuchUpload")
 }

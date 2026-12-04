@@ -18,6 +18,14 @@ var (
 	ErrBucketNotEmpty = errors.New("bucket not empty")
 	// ErrObjectNotFound is returned when the requested object does not exist.
 	ErrObjectNotFound = errors.New("object not found")
+	// ErrUploadNotFound is returned when a multipart upload ID does not exist for the bucket/key.
+	ErrUploadNotFound = errors.New("upload not found")
+	// ErrInvalidPartNumber is returned when a multipart part number is outside 1..10000.
+	ErrInvalidPartNumber = errors.New("invalid part number")
+	// ErrInvalidPart is returned when a completed part is missing or has a mismatched ETag.
+	ErrInvalidPart = errors.New("invalid part")
+	// ErrInvalidPartOrder is returned when completed parts are not in strictly ascending order.
+	ErrInvalidPartOrder = errors.New("invalid part order")
 )
 
 // ValidateBucket checks that bucket follows S3 bucket naming rules

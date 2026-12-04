@@ -70,6 +70,11 @@ type Store interface {
 	HeadObject(bucket, key string) (*ObjectInfo, error)
 	PutObject(bucket, key string, body io.Reader) (*ObjectInfo, error)
 	DeleteObject(bucket, key string) error
+	CreateMultipartUpload(bucket, key string) (string, error)
+	UploadPart(bucket, key, uploadID string, partNumber int, body io.Reader) (*MultipartPart, error)
+	CompleteMultipartUpload(bucket, key, uploadID string, parts []CompletedPart) (*ObjectInfo, error)
+	AbortMultipartUpload(bucket, key, uploadID string) error
+	ListParts(bucket, key, uploadID string) ([]MultipartPart, error)
 }
 
 var _ Store = (*Storage)(nil)
@@ -78,6 +83,8 @@ var _ Store = (*Storage)(nil)
 type Storage struct {
 	root      *os.Root
 	opMu      sync.Mutex
+	mpMu      sync.RWMutex
+	uploads   map[string]*multipartUpload
 	etagCache *etagCache
 }
 
@@ -103,6 +110,7 @@ func New(dataDir string) (*Storage, error) {
 
 	return &Storage{
 		root:      root,
+		uploads:   make(map[string]*multipartUpload),
 		etagCache: newETagCache(defaultETagCacheSize),
 	}, nil
 }
@@ -143,6 +151,14 @@ func (s *Storage) DeleteBucket(bucket string) error {
 		return err
 	}
 
+	if err := s.removeBucketLocked(bucket); err != nil {
+		return err
+	}
+	s.abortBucketUploads(bucket)
+	return nil
+}
+
+func (s *Storage) removeBucketLocked(bucket string) error {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 
@@ -163,6 +179,14 @@ func (s *Storage) DeleteEmptyBucket(bucket string) error {
 		return err
 	}
 
+	if err := s.removeEmptyBucketLocked(bucket); err != nil {
+		return err
+	}
+	s.abortBucketUploads(bucket)
+	return nil
+}
+
+func (s *Storage) removeEmptyBucketLocked(bucket string) error {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 
@@ -560,29 +584,11 @@ func (s *Storage) PutObject(bucket, key string, body io.Reader) (*ObjectInfo, er
 		return nil, err
 	}
 
-	s.opMu.Lock()
-	defer s.opMu.Unlock()
-
-	bucketRoot, err := s.openBucket(bucket)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = bucketRoot.Close() }()
-
-	if dir := path.Dir(key); dir != "." {
-		if err := bucketRoot.MkdirAll(filepath.FromSlash(dir), 0o755); err != nil {
-			return nil, err
-		}
-	}
-
-	targetRel := filepath.FromSlash(path.Join(bucket, key))
-	if err := s.root.Rename(tmpRel, targetRel); err != nil {
+	etag := hex.EncodeToString(h.Sum(nil))
+	if err := s.commitObject(bucket, key, tmpRel, size, info.ModTime(), etag); err != nil {
 		return nil, err
 	}
 	committed = true
-
-	etag := hex.EncodeToString(h.Sum(nil))
-	s.etagCache.set(bucket, key, size, info.ModTime(), etag)
 
 	return &ObjectInfo{
 		Key:          key,

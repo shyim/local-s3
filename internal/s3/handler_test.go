@@ -45,7 +45,18 @@ func (f failingStore) HeadObject(string, string) (*storage.ObjectInfo, error) { 
 func (f failingStore) PutObject(string, string, io.Reader) (*storage.ObjectInfo, error) {
 	return nil, f.err
 }
-func (f failingStore) DeleteObject(string, string) error { return f.err }
+func (f failingStore) DeleteObject(string, string) error           { return f.err }
+func (f failingStore) CreateMultipartUpload(string, string) (string, error) { return "", f.err }
+func (f failingStore) UploadPart(string, string, string, int, io.Reader) (*storage.MultipartPart, error) {
+	return nil, f.err
+}
+func (f failingStore) CompleteMultipartUpload(string, string, string, []storage.CompletedPart) (*storage.ObjectInfo, error) {
+	return nil, f.err
+}
+func (f failingStore) AbortMultipartUpload(string, string, string) error { return f.err }
+func (f failingStore) ListParts(string, string, string) ([]storage.MultipartPart, error) {
+	return nil, f.err
+}
 
 func TestHandlerListObjectsV1VsV2(t *testing.T) {
 	store := newTestStore(t)

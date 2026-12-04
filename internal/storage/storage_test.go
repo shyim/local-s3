@@ -490,3 +490,100 @@ func TestConcurrentOperations(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestMultipartUploadLifecycleAndErrors(t *testing.T) {
+	store, dir := newTestStorage(t)
+	require.NoError(t, store.EnsureBucket("test-bucket"))
+
+	// Missing bucket / invalid key fail immediately.
+	_, err := store.CreateMultipartUpload("missing-bucket", "a.bin")
+	assert.ErrorIs(t, err, ErrBucketNotFound)
+	_, err = store.CreateMultipartUpload("test-bucket", "../escape.bin")
+	assert.ErrorIs(t, err, ErrInvalidKey)
+
+	uploadID, err := store.CreateMultipartUpload("test-bucket", "nested/big.bin")
+	require.NoError(t, err)
+	require.Len(t, uploadID, 32)
+
+	// Upload parts out of order and overwrite part 1.
+	_, err = store.UploadPart("test-bucket", "nested/big.bin", uploadID, 1, strings.NewReader("stale"))
+	require.NoError(t, err)
+	p2, err := store.UploadPart("test-bucket", "nested/big.bin", uploadID, 2, strings.NewReader("-middle-"))
+	require.NoError(t, err)
+	p1, err := store.UploadPart("test-bucket", "nested/big.bin", uploadID, 1, strings.NewReader("first"))
+	require.NoError(t, err)
+	p3, err := store.UploadPart("test-bucket", "nested/big.bin", uploadID, 3, strings.NewReader("last"))
+	require.NoError(t, err)
+
+	// Invalid part numbers and wrong key/uploadID rejected.
+	_, err = store.UploadPart("test-bucket", "nested/big.bin", uploadID, 0, strings.NewReader("x"))
+	assert.ErrorIs(t, err, ErrInvalidPartNumber)
+	_, err = store.UploadPart("test-bucket", "nested/big.bin", uploadID, 10001, strings.NewReader("x"))
+	assert.ErrorIs(t, err, ErrInvalidPartNumber)
+	_, err = store.UploadPart("test-bucket", "other.bin", uploadID, 1, strings.NewReader("x"))
+	assert.ErrorIs(t, err, ErrUploadNotFound)
+
+	// ListParts returns sorted parts with latest overwritten part 1.
+	listed, err := store.ListParts("test-bucket", "nested/big.bin", uploadID)
+	require.NoError(t, err)
+	require.Len(t, listed, 3)
+	assert.Equal(t, 1, listed[0].PartNumber)
+	assert.Equal(t, p1.ETag, listed[0].ETag)
+	assert.Equal(t, 2, listed[1].PartNumber)
+	assert.Equal(t, 3, listed[2].PartNumber)
+
+	// Non-ascending order and mismatched ETag rejected without closing upload.
+	_, err = store.CompleteMultipartUpload("test-bucket", "nested/big.bin", uploadID, []CompletedPart{
+		{PartNumber: 2, ETag: p2.ETag},
+		{PartNumber: 1, ETag: p1.ETag},
+	})
+	assert.ErrorIs(t, err, ErrInvalidPartOrder)
+
+	_, err = store.CompleteMultipartUpload("test-bucket", "nested/big.bin", uploadID, []CompletedPart{
+		{PartNumber: 1, ETag: "wrong"},
+	})
+	assert.ErrorIs(t, err, ErrInvalidPart)
+
+	// Complete successfully (quoted and unquoted ETags both accepted).
+	info, err := store.CompleteMultipartUpload("test-bucket", "nested/big.bin", uploadID, []CompletedPart{
+		{PartNumber: 1, ETag: `"` + p1.ETag + `"`},
+		{PartNumber: 2, ETag: p2.ETag},
+		{PartNumber: 3, ETag: `"` + strings.ToUpper(p3.ETag) + `"`},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, int64(len("first-middle-last")), info.Size)
+	assert.True(t, strings.HasSuffix(info.ETag, "-3"))
+
+	// Verify final assembled bytes and multipart ETag cached on GetObject/HeadObject.
+	rc, gotInfo, err := store.GetObject("test-bucket", "nested/big.bin")
+	require.NoError(t, err)
+	data, err := io.ReadAll(rc)
+	require.NoError(t, err)
+	require.NoError(t, rc.Close())
+	assert.Equal(t, "first-middle-last", string(data))
+	assert.Equal(t, info.ETag, gotInfo.ETag)
+
+	// Staging directory removed and upload ID is no longer active.
+	_, err = os.Stat(filepath.Join(dir, uploadsDir, multipartSubDir, uploadID))
+	assert.True(t, os.IsNotExist(err))
+	_, err = store.ListParts("test-bucket", "nested/big.bin", uploadID)
+	assert.ErrorIs(t, err, ErrUploadNotFound)
+
+	// Abort cleans up staged parts and rejects subsequent operations.
+	abortID, err := store.CreateMultipartUpload("test-bucket", "aborted.bin")
+	require.NoError(t, err)
+	_, err = store.UploadPart("test-bucket", "aborted.bin", abortID, 1, strings.NewReader("discard"))
+	require.NoError(t, err)
+	require.NoError(t, store.AbortMultipartUpload("test-bucket", "aborted.bin", abortID))
+	_, err = os.Stat(filepath.Join(dir, uploadsDir, multipartSubDir, abortID))
+	assert.True(t, os.IsNotExist(err))
+	assert.ErrorIs(t, store.AbortMultipartUpload("test-bucket", "aborted.bin", abortID), ErrUploadNotFound)
+
+	// Deleting a bucket aborts its active multipart uploads cleanly.
+	require.NoError(t, store.EnsureBucket("ephemeral"))
+	orphanID, err := store.CreateMultipartUpload("ephemeral", "part.bin")
+	require.NoError(t, err)
+	require.NoError(t, store.DeleteBucket("ephemeral"))
+	_, err = store.ListParts("ephemeral", "part.bin", orphanID)
+	assert.ErrorIs(t, err, ErrUploadNotFound)
+}

@@ -84,16 +84,41 @@ func (h *Handler) serveBucket(w http.ResponseWriter, r *http.Request, account *a
 }
 
 func (h *Handler) serveObject(w http.ResponseWriter, r *http.Request, account *auth.Account, bucket, key string) {
+	q := r.URL.Query()
+	uploadID := q.Get("uploadId")
+
 	switch r.Method {
 	case http.MethodGet:
+		if uploadID != "" {
+			h.handleListParts(w, r, bucket, key, uploadID)
+			return
+		}
 		h.handleGetObject(w, r, bucket, key)
 	case http.MethodPut:
+		if uploadID != "" {
+			h.handleUploadPart(w, r, account, bucket, key, uploadID)
+			return
+		}
 		if r.Header.Get("X-Amz-Copy-Source") != "" {
 			h.handleCopyObject(w, r, account, bucket, key)
 			return
 		}
 		h.handlePutObject(w, r, account, bucket, key)
+	case http.MethodPost:
+		if q.Has("uploads") {
+			h.handleCreateMultipartUpload(w, r, account, bucket, key)
+			return
+		}
+		if uploadID != "" {
+			h.handleCompleteMultipartUpload(w, r, account, bucket, key, uploadID)
+			return
+		}
+		writeError(w, r, http.StatusMethodNotAllowed, "MethodNotAllowed", "Method not allowed")
 	case http.MethodDelete:
+		if uploadID != "" {
+			h.handleAbortMultipartUpload(w, r, account, bucket, key, uploadID)
+			return
+		}
 		h.handleDeleteObject(w, r, account, bucket, key)
 	case http.MethodHead:
 		h.handleHeadObject(w, r, bucket, key)
