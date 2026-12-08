@@ -34,6 +34,6 @@ jobs:
       - name: Run golangci-lint
         uses: golangci/golangci-lint-action@v9
         with:
-          version: v2
+          version: v2.15
 
       - run: go test -race -v -count=1 ./...
