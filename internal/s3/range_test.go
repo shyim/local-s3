@@ -47,6 +47,37 @@ func TestParseByteRange(t *testing.T) {
 	}
 }
 
+func TestParseCopySourceRange(t *testing.T) {
+	first, length, valid, inBounds := parseCopySourceRange("bytes=0-4", 10)
+	assert.True(t, valid)
+	assert.True(t, inBounds)
+	assert.Equal(t, int64(0), first)
+	assert.Equal(t, int64(5), length)
+
+	first, length, valid, inBounds = parseCopySourceRange("bytes=5-9", 10)
+	assert.True(t, valid)
+	assert.True(t, inBounds)
+	assert.Equal(t, int64(5), first)
+	assert.Equal(t, int64(5), length)
+
+	// Out-of-bounds endpoints
+	for _, raw := range []string{"bytes=0-10", "bytes=10-12", "bytes=0-0"} {
+		size := int64(10)
+		if raw == "bytes=0-0" {
+			size = 0
+		}
+		_, _, valid, inBounds := parseCopySourceRange(raw, size)
+		assert.True(t, valid, "raw=%s", raw)
+		assert.False(t, inBounds, "raw=%s", raw)
+	}
+
+	// Invalid syntax (open-ended, suffix, reversed, wrong unit)
+	for _, raw := range []string{"bytes=0-", "bytes=-5", "bytes=5-2", "items=0-4", "bytes=a-b"} {
+		_, _, valid, _ := parseCopySourceRange(raw, 10)
+		assert.False(t, valid, "raw=%s", raw)
+	}
+}
+
 func TestMatchETagHeader(t *testing.T) {
 	const etag = "abc123"
 	assert.True(t, matchETagHeader(`"abc123"`, etag, false))

@@ -583,7 +583,23 @@ func TestMultipartUploadLifecycleAndErrors(t *testing.T) {
 	require.NoError(t, store.EnsureBucket("ephemeral"))
 	orphanID, err := store.CreateMultipartUpload("ephemeral", "part.bin")
 	require.NoError(t, err)
+
+	// ListMultipartUploads lists active uploads filtered by prefix and sorted by (Key, UploadID).
+	uB, err := store.CreateMultipartUpload("ephemeral", "dir/b.bin")
+	require.NoError(t, err)
+	uA, err := store.CreateMultipartUpload("ephemeral", "dir/a.bin")
+	require.NoError(t, err)
+	listedUploads, err := store.ListMultipartUploads("ephemeral", "dir/")
+	require.NoError(t, err)
+	require.Len(t, listedUploads, 2)
+	assert.Equal(t, "dir/a.bin", listedUploads[0].Key)
+	assert.Equal(t, uA, listedUploads[0].UploadID)
+	assert.Equal(t, "dir/b.bin", listedUploads[1].Key)
+	assert.Equal(t, uB, listedUploads[1].UploadID)
+
 	require.NoError(t, store.DeleteBucket("ephemeral"))
 	_, err = store.ListParts("ephemeral", "part.bin", orphanID)
 	assert.ErrorIs(t, err, ErrUploadNotFound)
+	_, err = store.ListMultipartUploads("ephemeral", "")
+	assert.ErrorIs(t, err, ErrBucketNotFound)
 }

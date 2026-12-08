@@ -133,6 +133,38 @@ type xmlListPartsResult struct {
 	Parts                []xmlPart `xml:"Part"`
 }
 
+type xmlMultipartUpload struct {
+	Key          string   `xml:"Key"`
+	UploadID     string   `xml:"UploadId"`
+	Initiator    xmlOwner `xml:"Initiator"`
+	Owner        xmlOwner `xml:"Owner"`
+	StorageClass string   `xml:"StorageClass"`
+	Initiated    string   `xml:"Initiated"`
+}
+
+type xmlListMultipartUploadsResult struct {
+	XMLName            xml.Name             `xml:"ListMultipartUploadsResult"`
+	Xmlns              string               `xml:"xmlns,attr"`
+	Bucket             string               `xml:"Bucket"`
+	KeyMarker          string               `xml:"KeyMarker"`
+	UploadIDMarker     string               `xml:"UploadIdMarker"`
+	NextKeyMarker      string               `xml:"NextKeyMarker,omitempty"`
+	NextUploadIDMarker string               `xml:"NextUploadIdMarker,omitempty"`
+	Prefix             string               `xml:"Prefix"`
+	Delimiter          string               `xml:"Delimiter,omitempty"`
+	MaxUploads         int                  `xml:"MaxUploads"`
+	IsTruncated        bool                 `xml:"IsTruncated"`
+	Uploads            []xmlMultipartUpload `xml:"Upload"`
+	CommonPrefixes     []xmlCommonPrefix    `xml:"CommonPrefixes,omitempty"`
+}
+
+type xmlCopyPartResult struct {
+	XMLName      xml.Name `xml:"CopyPartResult"`
+	Xmlns        string   `xml:"xmlns,attr"`
+	ETag         string   `xml:"ETag"`
+	LastModified string   `xml:"LastModified"`
+}
+
 func writeXMLResponse(w http.ResponseWriter, status int, v any) {
 	var buf bytes.Buffer
 	buf.WriteString(xml.Header)

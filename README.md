@@ -131,7 +131,9 @@ If no accounts are configured, the server allows unauthenticated access.
 | DeleteObject | `DELETE /<bucket>/<key>` | |
 | DeleteObjects | `POST /<bucket>?delete` | |
 | CreateMultipartUpload | `POST /<bucket>/<key>?uploads` | |
+| ListMultipartUploads | `GET /<bucket>?uploads` | |
 | UploadPart | `PUT /<bucket>/<key>?partNumber=...&uploadId=...` | |
+| UploadPartCopy | `PUT /<bucket>/<key>?partNumber=...&uploadId=...` | `X-Amz-Copy-Source` (+ optional range) |
 | CompleteMultipartUpload | `POST /<bucket>/<key>?uploadId=...` | |
 | AbortMultipartUpload | `DELETE /<bucket>/<key>?uploadId=...` | |
 | ListParts | `GET /<bucket>/<key>?uploadId=...` | |

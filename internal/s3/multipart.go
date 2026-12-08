@@ -7,7 +7,9 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/shyim/local-s3/internal/auth"
@@ -17,6 +19,7 @@ import (
 const (
 	maxCompleteMultipartBody = 4 << 20 // 4 MiB
 	defaultMaxParts          = 1000
+	defaultMaxUploads        = 1000
 )
 
 func (h *Handler) handleCreateMultipartUpload(w http.ResponseWriter, r *http.Request, account *auth.Account, bucket, key string) {
@@ -76,6 +79,197 @@ func (h *Handler) handleUploadPart(w http.ResponseWriter, r *http.Request, accou
 	}
 	w.Header().Set("ETag", fmt.Sprintf("\"%s\"", part.ETag))
 	w.WriteHeader(http.StatusOK)
+}
+
+func (h *Handler) handleUploadPartCopy(w http.ResponseWriter, r *http.Request, account *auth.Account, dstBucket, dstKey, uploadID string) {
+	if !requireWrite(w, r, account) {
+		return
+	}
+
+	partNumber, err := strconv.Atoi(r.URL.Query().Get("partNumber"))
+	if err != nil || partNumber < 1 || partNumber > 10000 {
+		writeError(w, r, http.StatusBadRequest, "InvalidArgument", "Part number must be an integer between 1 and 10000, inclusive")
+		return
+	}
+
+	srcBucket, srcKey, ok := parseCopySource(r.Header.Get("X-Amz-Copy-Source"))
+	if !ok {
+		writeError(w, r, http.StatusBadRequest, "InvalidArgument", "Invalid copy source")
+		return
+	}
+
+	if account != nil && !account.CanAccessBucket(srcBucket) {
+		writeError(w, r, http.StatusForbidden, "AccessDenied", "Access Denied")
+		return
+	}
+
+	srcReader, srcInfo, err := h.store.GetObject(srcBucket, srcKey)
+	if err != nil {
+		writeStorageError(w, r, err)
+		return
+	}
+	defer func() { _ = srcReader.Close() }()
+
+	if !evalCopyPreconditions(r, srcInfo) {
+		writeError(w, r, http.StatusPreconditionFailed, "PreconditionFailed", "At least one of the pre-conditions you specified did not hold")
+		return
+	}
+
+	var partReader io.Reader = srcReader
+	if rawRange := strings.TrimSpace(r.Header.Get("X-Amz-Copy-Source-Range")); rawRange != "" {
+		first, length, valid, inBounds := parseCopySourceRange(rawRange, srcInfo.Size)
+		if !valid {
+			writeError(w, r, http.StatusBadRequest, "InvalidArgument", "The x-amz-copy-source-range value must be of the form bytes=first-last where first and last are the zero-based offsets of the first and last bytes to copy")
+			return
+		}
+		if !inBounds {
+			writeError(w, r, http.StatusRequestedRangeNotSatisfiable, "InvalidRange", "The requested copy source range is not satisfiable")
+			return
+		}
+		if _, err := srcReader.Seek(first, io.SeekStart); err != nil {
+			slog.Error("failed to seek copy source", "bucket", srcBucket, "key", srcKey, "first", first, "error", err)
+			writeError(w, r, http.StatusInternalServerError, "InternalError", err.Error())
+			return
+		}
+		partReader = io.LimitReader(srcReader, length)
+	}
+
+	part, err := h.store.UploadPart(dstBucket, dstKey, uploadID, partNumber, partReader)
+	if err != nil {
+		writeStorageError(w, r, err)
+		return
+	}
+
+	etag := fmt.Sprintf("\"%s\"", part.ETag)
+	w.Header().Set("ETag", etag)
+	writeXMLResponse(w, http.StatusOK, xmlCopyPartResult{
+		Xmlns:        s3XMLNS,
+		ETag:         etag,
+		LastModified: part.LastModified.UTC().Format(time.RFC3339),
+	})
+}
+
+func (h *Handler) handleListMultipartUploads(w http.ResponseWriter, r *http.Request, bucket string) {
+	q := r.URL.Query()
+	prefix := q.Get("prefix")
+	delimiter := q.Get("delimiter")
+	keyMarker := q.Get("key-marker")
+	uploadIDMarker := q.Get("upload-id-marker")
+
+	maxUploads := defaultMaxUploads
+	if raw := q.Get("max-uploads"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 0 {
+			writeError(w, r, http.StatusBadRequest, "InvalidArgument", "Argument max-uploads must be a non-negative integer")
+			return
+		}
+		maxUploads = n
+	}
+
+	allUploads, err := h.store.ListMultipartUploads(bucket, prefix)
+	if err != nil {
+		writeStorageError(w, r, err)
+		return
+	}
+
+	var uploads []storage.MultipartUploadInfo
+	var commonPrefixes []string
+	prefixSet := make(map[string]bool)
+
+	for _, u := range allUploads {
+		if delimiter != "" {
+			afterPrefix := u.Key[len(prefix):]
+			if idx := strings.Index(afterPrefix, delimiter); idx >= 0 {
+				cp := prefix + afterPrefix[:idx+len(delimiter)]
+				if keyMarker != "" && cp <= keyMarker {
+					continue
+				}
+				if !prefixSet[cp] {
+					prefixSet[cp] = true
+					commonPrefixes = append(commonPrefixes, cp)
+				}
+				continue
+			}
+		}
+
+		if keyMarker != "" {
+			if uploadIDMarker != "" {
+				if u.Key < keyMarker || (u.Key == keyMarker && u.UploadID <= uploadIDMarker) {
+					continue
+				}
+			} else if u.Key <= keyMarker {
+				continue
+			}
+		}
+		uploads = append(uploads, u)
+	}
+	slices.Sort(commonPrefixes)
+
+	var (
+		isTruncated        bool
+		nextKeyMarker      string
+		nextUploadIDMarker string
+	)
+	if maxUploads == 0 {
+		uploads = nil
+		commonPrefixes = nil
+	} else if len(uploads)+len(commonPrefixes) > maxUploads {
+		isTruncated = true
+		ui, pi := 0, 0
+		for ui+pi < maxUploads {
+			switch {
+			case ui >= len(uploads):
+				nextKeyMarker = commonPrefixes[pi]
+				nextUploadIDMarker = ""
+				pi++
+			case pi >= len(commonPrefixes):
+				nextKeyMarker = uploads[ui].Key
+				nextUploadIDMarker = uploads[ui].UploadID
+				ui++
+			case uploads[ui].Key <= commonPrefixes[pi]:
+				nextKeyMarker = uploads[ui].Key
+				nextUploadIDMarker = uploads[ui].UploadID
+				ui++
+			default:
+				nextKeyMarker = commonPrefixes[pi]
+				nextUploadIDMarker = ""
+				pi++
+			}
+		}
+		uploads = uploads[:ui]
+		commonPrefixes = commonPrefixes[:pi]
+	}
+
+	xmlUploads := make([]xmlMultipartUpload, 0, len(uploads))
+	for _, u := range uploads {
+		xmlUploads = append(xmlUploads, xmlMultipartUpload{
+			Key:          u.Key,
+			UploadID:     u.UploadID,
+			Initiator:    defaultOwner,
+			Owner:        defaultOwner,
+			StorageClass: "STANDARD",
+			Initiated:    u.Initiated.UTC().Format(time.RFC3339),
+		})
+	}
+	xmlPrefixes := make([]xmlCommonPrefix, 0, len(commonPrefixes))
+	for _, cp := range commonPrefixes {
+		xmlPrefixes = append(xmlPrefixes, xmlCommonPrefix{Prefix: cp})
+	}
+
+	writeXMLResponse(w, http.StatusOK, xmlListMultipartUploadsResult{
+		Xmlns:              s3XMLNS,
+		Bucket:             bucket,
+		KeyMarker:          keyMarker,
+		UploadIDMarker:     uploadIDMarker,
+		NextKeyMarker:      nextKeyMarker,
+		NextUploadIDMarker: nextUploadIDMarker,
+		Prefix:             prefix,
+		Delimiter:          delimiter,
+		MaxUploads:         maxUploads,
+		IsTruncated:        isTruncated,
+		Uploads:            xmlUploads,
+		CommonPrefixes:     xmlPrefixes,
+	})
 }
 
 func (h *Handler) handleCompleteMultipartUpload(w http.ResponseWriter, r *http.Request, account *auth.Account, bucket, key, uploadID string) {

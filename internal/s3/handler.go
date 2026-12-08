@@ -78,6 +78,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) serveBucket(w http.ResponseWriter, r *http.Request, account *auth.Account, bucket string) {
 	switch r.Method {
 	case http.MethodGet:
+		if r.URL.Query().Has("uploads") {
+			h.handleListMultipartUploads(w, r, bucket)
+			return
+		}
 		if r.URL.Query().Has("list-type") {
 			if r.URL.Query().Get("list-type") != "2" {
 				writeError(w, r, http.StatusBadRequest, "InvalidArgument", "Invalid list-type")
@@ -117,6 +121,10 @@ func (h *Handler) serveObject(w http.ResponseWriter, r *http.Request, account *a
 		h.handleGetObject(w, r, bucket, key)
 	case http.MethodPut:
 		if uploadID != "" {
+			if r.Header.Get("X-Amz-Copy-Source") != "" {
+				h.handleUploadPartCopy(w, r, account, bucket, key, uploadID)
+				return
+			}
 			h.handleUploadPart(w, r, account, bucket, key, uploadID)
 			return
 		}

@@ -57,6 +57,9 @@ func (f failingStore) AbortMultipartUpload(string, string, string) error { retur
 func (f failingStore) ListParts(string, string, string) ([]storage.MultipartPart, error) {
 	return nil, f.err
 }
+func (f failingStore) ListMultipartUploads(string, string) ([]storage.MultipartUploadInfo, error) {
+	return nil, f.err
+}
 
 func TestHandlerListObjectsV1VsV2(t *testing.T) {
 	store := newTestStore(t)

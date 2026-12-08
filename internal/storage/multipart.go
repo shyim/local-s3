@@ -35,6 +35,13 @@ type CompletedPart struct {
 	ETag       string
 }
 
+// MultipartUploadInfo describes an active in-progress multipart upload.
+type MultipartUploadInfo struct {
+	Key       string
+	UploadID  string
+	Initiated time.Time
+}
+
 type multipartUpload struct {
 	mu      sync.Mutex
 	id      string
@@ -348,6 +355,42 @@ func (s *Storage) ListParts(bucket, key, uploadID string) ([]MultipartPart, erro
 		return cmp.Compare(a.PartNumber, b.PartNumber)
 	})
 	return parts, nil
+}
+
+// ListMultipartUploads returns active multipart uploads in bucket matching prefix,
+// ordered by key, initiation timestamp, and upload ID per S3 semantics.
+func (s *Storage) ListMultipartUploads(bucket, prefix string) ([]MultipartUploadInfo, error) {
+	if err := ValidateBucket(bucket); err != nil {
+		return nil, err
+	}
+	if _, err := s.statBucket(bucket); err != nil {
+		return nil, err
+	}
+
+	s.mpMu.RLock()
+	var uploads []MultipartUploadInfo
+	for _, u := range s.uploads {
+		if u.bucket != bucket {
+			continue
+		}
+		if prefix != "" && !strings.HasPrefix(u.key, prefix) {
+			continue
+		}
+		uploads = append(uploads, MultipartUploadInfo{
+			Key:       u.key,
+			UploadID:  u.id,
+			Initiated: u.created,
+		})
+	}
+	s.mpMu.RUnlock()
+
+	slices.SortFunc(uploads, func(a, b MultipartUploadInfo) int {
+		return cmp.Or(
+			cmp.Compare(a.Key, b.Key),
+			cmp.Compare(a.UploadID, b.UploadID),
+		)
+	})
+	return uploads, nil
 }
 
 func (s *Storage) lookupUpload(bucket, key, uploadID string) (*multipartUpload, bool) {

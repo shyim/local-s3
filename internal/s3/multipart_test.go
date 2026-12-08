@@ -124,3 +124,51 @@ func TestParseCompleteMultipartRequest(t *testing.T) {
 		assert.ErrorIs(t, err, errMalformedXML, "bad=%q", bad)
 	}
 }
+
+func TestHandlerUploadPartCopyAndListUploadsErrors(t *testing.T) {
+	store := newTestStore(t)
+	require.NoError(t, store.EnsureBucket("allowed"))
+	require.NoError(t, store.EnsureBucket("secret"))
+	_, err := store.PutObject("allowed", "src.bin", strings.NewReader("0123456789"))
+	require.NoError(t, err)
+	_, err = store.PutObject("secret", "classified.bin", strings.NewReader("secret"))
+	require.NoError(t, err)
+
+	uploadID, err := store.CreateMultipartUpload("allowed", "dst.bin")
+	require.NoError(t, err)
+
+	h := NewHandler(store, nil)
+
+	// Invalid copy source range syntax -> 400 InvalidArgument
+	badSyntax := httptest.NewRequest(http.MethodPut, fmt.Sprintf("/allowed/dst.bin?partNumber=1&uploadId=%s", uploadID), nil)
+	badSyntax.Header.Set("X-Amz-Copy-Source", "/allowed/src.bin")
+	badSyntax.Header.Set("X-Amz-Copy-Source-Range", "bytes=0-")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, badSyntax)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Contains(t, rec.Body.String(), "<Code>InvalidArgument</Code>")
+
+	// Out-of-bounds copy source range -> 416 InvalidRange
+	oob := httptest.NewRequest(http.MethodPut, fmt.Sprintf("/allowed/dst.bin?partNumber=1&uploadId=%s", uploadID), nil)
+	oob.Header.Set("X-Amz-Copy-Source", "/allowed/src.bin")
+	oob.Header.Set("X-Amz-Copy-Source-Range", "bytes=0-10")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, oob)
+	assert.Equal(t, http.StatusRequestedRangeNotSatisfiable, rec.Code)
+	assert.Contains(t, rec.Body.String(), "<Code>InvalidRange</Code>")
+
+	// Restricted account cannot UploadPartCopy from a forbidden source bucket -> 403 AccessDenied
+	restricted := &auth.Account{Name: "r", Buckets: []string{"allowed"}}
+	forbidReq := httptest.NewRequest(http.MethodPut, fmt.Sprintf("/allowed/dst.bin?partNumber=1&uploadId=%s", uploadID), nil)
+	forbidReq.Header.Set("X-Amz-Copy-Source", "/secret/classified.bin")
+	rec = httptest.NewRecorder()
+	h.handleUploadPartCopy(rec, forbidReq, restricted, "allowed", "dst.bin", uploadID)
+	assert.Equal(t, http.StatusForbidden, rec.Code)
+	assert.Contains(t, rec.Body.String(), "<Code>AccessDenied</Code>")
+
+	// ListMultipartUploads invalid max-uploads -> 400 InvalidArgument
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/allowed?uploads&max-uploads=-1", nil))
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Contains(t, rec.Body.String(), "<Code>InvalidArgument</Code>")
+}

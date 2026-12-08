@@ -161,3 +161,26 @@ func parseByteRange(header string, size int64) (start, length int64, validSyntax
 	}
 	return s, e - s + 1, true, true
 }
+
+// parseCopySourceRange parses an X-Amz-Copy-Source-Range header ("bytes=first-last").
+// Per AWS S3 UploadPartCopy semantics, both endpoints are required and must satisfy
+// 0 <= first <= last < size.
+func parseCopySourceRange(header string, size int64) (first, length int64, validSyntax, inBounds bool) {
+	spec, ok := strings.CutPrefix(strings.TrimSpace(header), "bytes=")
+	if !ok {
+		return 0, 0, false, false
+	}
+	firstStr, lastStr, ok := strings.Cut(strings.TrimSpace(spec), "-")
+	if !ok || firstStr == "" || lastStr == "" {
+		return 0, 0, false, false
+	}
+	f, err1 := strconv.ParseInt(firstStr, 10, 64)
+	l, err2 := strconv.ParseInt(lastStr, 10, 64)
+	if err1 != nil || err2 != nil || f < 0 || l < 0 || f > l {
+		return 0, 0, false, false
+	}
+	if size == 0 || f >= size || l >= size {
+		return 0, 0, true, false
+	}
+	return f, l - f + 1, true, true
+}

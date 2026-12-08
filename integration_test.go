@@ -1396,3 +1396,129 @@ func TestPresignedBrowserCORSFlow(t *testing.T) {
 	require.Equal(t, http.StatusOK, uiResp.StatusCode)
 	assert.Empty(t, uiResp.Header.Get("Access-Control-Allow-Origin"))
 }
+
+func TestListMultipartUploadsAndUploadPartCopySDK(t *testing.T) {
+	client := setupTestServer(t)
+	ctx := t.Context()
+
+	for _, b := range []string{"src-bucket", "dst-bucket"} {
+		_, err := client.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String(b)})
+		require.NoError(t, err)
+	}
+
+	// Seed source object for UploadPartCopy
+	_, err := client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket: aws.String("src-bucket"),
+		Key:    aws.String("origin.bin"),
+		Body:   strings.NewReader("0123456789abcdef"),
+	})
+	require.NoError(t, err)
+
+	// Start multiple multipart uploads (including two on the same key and nested folders)
+	u1, err := client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
+		Bucket: aws.String("dst-bucket"),
+		Key:    aws.String("a.bin"),
+	})
+	require.NoError(t, err)
+	u2, err := client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
+		Bucket: aws.String("dst-bucket"),
+		Key:    aws.String("a.bin"),
+	})
+	require.NoError(t, err)
+	u3, err := client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
+		Bucket: aws.String("dst-bucket"),
+		Key:    aws.String("dir/nested.bin"),
+	})
+	require.NoError(t, err)
+
+	// Paginate ListMultipartUploads with MaxUploads=1 across duplicate keys
+	var gotIDs []string
+	var keyMarker, uploadIDMarker *string
+	for {
+		out, err := client.ListMultipartUploads(ctx, &s3.ListMultipartUploadsInput{
+			Bucket:         aws.String("dst-bucket"),
+			MaxUploads:     aws.Int32(1),
+			KeyMarker:      keyMarker,
+			UploadIdMarker: uploadIDMarker,
+		})
+		require.NoError(t, err)
+		for _, up := range out.Uploads {
+			gotIDs = append(gotIDs, aws.ToString(up.UploadId))
+		}
+		if !aws.ToBool(out.IsTruncated) {
+			break
+		}
+		keyMarker = out.NextKeyMarker
+		uploadIDMarker = out.NextUploadIdMarker
+	}
+	assert.ElementsMatch(t, []string{
+		aws.ToString(u1.UploadId),
+		aws.ToString(u2.UploadId),
+		aws.ToString(u3.UploadId),
+	}, gotIDs)
+
+	// ListMultipartUploads with Delimiter="/" groups "dir/" as CommonPrefix
+	delimOut, err := client.ListMultipartUploads(ctx, &s3.ListMultipartUploadsInput{
+		Bucket:    aws.String("dst-bucket"),
+		Delimiter: aws.String("/"),
+	})
+	require.NoError(t, err)
+	assert.Len(t, delimOut.Uploads, 2)
+	require.Len(t, delimOut.CommonPrefixes, 1)
+	assert.Equal(t, "dir/", aws.ToString(delimOut.CommonPrefixes[0].Prefix))
+
+	// Assemble dst-bucket/a.bin using UploadPartCopy with ranges:
+	// part 1 = "abcdef" (bytes 10-15), part 2 = "0123" (bytes 0-3)
+	p1, err := client.UploadPartCopy(ctx, &s3.UploadPartCopyInput{
+		Bucket:          aws.String("dst-bucket"),
+		Key:             aws.String("a.bin"),
+		UploadId:        u1.UploadId,
+		PartNumber:      aws.Int32(1),
+		CopySource:      aws.String("src-bucket/origin.bin"),
+		CopySourceRange: aws.String("bytes=10-15"),
+	})
+	require.NoError(t, err)
+	require.NotNil(t, p1.CopyPartResult)
+
+	p2, err := client.UploadPartCopy(ctx, &s3.UploadPartCopyInput{
+		Bucket:          aws.String("dst-bucket"),
+		Key:             aws.String("a.bin"),
+		UploadId:        u1.UploadId,
+		PartNumber:      aws.Int32(2),
+		CopySource:      aws.String("src-bucket/origin.bin"),
+		CopySourceRange: aws.String("bytes=0-3"),
+	})
+	require.NoError(t, err)
+	require.NotNil(t, p2.CopyPartResult)
+
+	_, err = client.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
+		Bucket:   aws.String("dst-bucket"),
+		Key:      aws.String("a.bin"),
+		UploadId: u1.UploadId,
+		MultipartUpload: &types.CompletedMultipartUpload{
+			Parts: []types.CompletedPart{
+				{PartNumber: aws.Int32(1), ETag: p1.CopyPartResult.ETag},
+				{PartNumber: aws.Int32(2), ETag: p2.CopyPartResult.ETag},
+			},
+		},
+	})
+	require.NoError(t, err)
+
+	// Verify assembled bytes from UploadPartCopy ranges
+	got, err := client.GetObject(ctx, &s3.GetObjectInput{
+		Bucket: aws.String("dst-bucket"),
+		Key:    aws.String("a.bin"),
+	})
+	require.NoError(t, err)
+	defer func() { _ = got.Body.Close() }()
+	body, err := io.ReadAll(got.Body)
+	require.NoError(t, err)
+	assert.Equal(t, "abcdef0123", string(body))
+
+	// Completed upload no longer appears in ListMultipartUploads
+	remaining, err := client.ListMultipartUploads(ctx, &s3.ListMultipartUploadsInput{
+		Bucket: aws.String("dst-bucket"),
+	})
+	require.NoError(t, err)
+	assert.Len(t, remaining.Uploads, 2)
+}

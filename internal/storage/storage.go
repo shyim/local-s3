@@ -72,6 +72,7 @@ type Store interface {
 	CompleteMultipartUpload(bucket, key, uploadID string, parts []CompletedPart) (*ObjectInfo, error)
 	AbortMultipartUpload(bucket, key, uploadID string) error
 	ListParts(bucket, key, uploadID string) ([]MultipartPart, error)
+	ListMultipartUploads(bucket, prefix string) ([]MultipartUploadInfo, error)
 }
 
 var _ Store = (*Storage)(nil)
