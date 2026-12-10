@@ -1,0 +1,143 @@
+# yaml-language-server: $schema=https://goreleaser.com/static/schema.json
+version: 2
+
+project_name: local-s3
+
+before:
+  hooks:
+    - go mod download
+    - npx @tailwindcss/cli -i internal/static/input.css -o internal/static/output.css --minify
+    - templ generate
+
+builds:
+  - id: local-s3
+    main: .
+    binary: local-s3
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X main.version={{.Version}} -X main.commit={{.Commit}} -X main.date={{.Date}}
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    mod_timestamp: "{{ .CommitTimestamp }}"
+
+archives:
+  - id: default
+    ids:
+      - local-s3
+    formats:
+      - tar.gz
+    format_overrides:
+      - goos: windows
+        formats:
+          - zip
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - LICENSE
+      - README.md
+
+checksum:
+  name_template: checksums.txt
+
+sboms:
+  - id: archive-sbom
+    artifacts: archive
+
+nfpms:
+  - id: packages
+    package_name: local-s3
+    ids:
+      - local-s3
+    vendor: Soner Sayakci
+    homepage: https://github.com/shyim/local-s3
+    maintainer: Soner Sayakci <github@shyim.de>
+    description: Lightweight, single-binary S3-compatible server for local development and testing
+    license: MIT
+    formats:
+      - deb
+      - rpm
+      - apk
+    bindir: /usr/bin
+    contents:
+      - src: ./LICENSE
+        dst: /usr/share/doc/local-s3/LICENSE
+      - src: ./README.md
+        dst: /usr/share/doc/local-s3/README.md
+
+dockers_v2:
+  - id: local-s3
+    dockerfile: Dockerfile.goreleaser
+    ids:
+      - local-s3
+    images:
+      - ghcr.io/shyim/local-s3
+    tags:
+      - "{{ .Version }}"
+      - "{{ if and (not .Prerelease) (not .IsSnapshot) }}{{ .Major }}.{{ .Minor }}{{ end }}"
+      - "{{ if and (not .Prerelease) (not .IsSnapshot) }}{{ .Major }}{{ end }}"
+      - "{{ if and (not .Prerelease) (not .IsSnapshot) }}latest{{ end }}"
+    platforms:
+      - linux/amd64
+      - linux/arm64
+    labels:
+      org.opencontainers.image.title: "{{ .ProjectName }}"
+      org.opencontainers.image.description: "Lightweight, single-binary S3-compatible server for local development and testing"
+      org.opencontainers.image.url: "https://github.com/shyim/local-s3"
+      org.opencontainers.image.source: "https://github.com/shyim/local-s3"
+      org.opencontainers.image.version: "{{ .Version }}"
+      org.opencontainers.image.created: "{{ .Date }}"
+      org.opencontainers.image.revision: "{{ .FullCommit }}"
+      org.opencontainers.image.licenses: "MIT"
+    annotations:
+      org.opencontainers.image.title: "{{ .ProjectName }}"
+      org.opencontainers.image.description: "Lightweight, single-binary S3-compatible server for local development and testing"
+      org.opencontainers.image.url: "https://github.com/shyim/local-s3"
+      org.opencontainers.image.source: "https://github.com/shyim/local-s3"
+      org.opencontainers.image.version: "{{ .Version }}"
+      org.opencontainers.image.created: "{{ .Date }}"
+      org.opencontainers.image.revision: "{{ .FullCommit }}"
+      org.opencontainers.image.licenses: "MIT"
+
+docker_digest:
+  name_template: digests.txt
+
+snapshot:
+  version_template: "{{ incpatch .Version }}-next"
+
+changelog:
+  sort: asc
+  use: github
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^chore:"
+      - "^ci:"
+      - "^style:"
+      - "Merge pull request"
+      - "Merge branch"
+  groups:
+    - title: Features
+      regexp: '^.*?feat(\([[:word:]]+\))??!?:.+$'
+      order: 0
+    - title: Bug Fixes
+      regexp: '^.*?fix(\([[:word:]]+\))??!?:.+$'
+      order: 1
+    - title: Refactoring & Performance
+      regexp: '^.*?(refactor|perf)(\([[:word:]]+\))??!?:.+$'
+      order: 2
+    - title: Others
+      order: 999
+
+release:
+  github:
+    owner: shyim
+    name: local-s3
+  prerelease: auto

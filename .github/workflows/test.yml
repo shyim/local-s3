@@ -37,3 +37,10 @@ jobs:
           version: v2.15
 
       - run: go test -race -v -count=1 ./...
+
+      - name: Check GoReleaser config
+        uses: goreleaser/goreleaser-action@v7
+        with:
+          distribution: goreleaser
+          version: '~> v2'
+          args: check
