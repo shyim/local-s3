@@ -24,25 +24,13 @@ If you need production durability, replication, or scalability, use one of the a
 
 ## Quick Start
 
-### Prerequisites
+### Install
 
-- Go 1.27.3+
-- Node.js 26+ (run `npm ci` to install frontend build dependencies)
-- [templ](https://templ.guide/) (from the repository directory, run `go install github.com/a-h/templ/cmd/templ@$(go list -m -f '{{.Version}}' github.com/a-h/templ)` to match the version in `go.mod`)
+#### Pre-built binaries & packages
 
-### Run locally
+Download archives (`.tar.gz` / `.zip`), Linux packages (`.deb`, `.rpm`, `.apk`), checksums, and SPDX SBOMs from the [GitHub Releases](https://github.com/shyim/local-s3/releases) page.
 
-```bash
-# Start with a single admin account
-S3_ACCOUNT_ADMIN=mykey:mysecret go run .
-
-# Or use make
-S3_ACCOUNT_ADMIN=mykey:mysecret make run
-```
-
-The server starts on `:9000` by default. Open [http://localhost:9000/_ui](http://localhost:9000/_ui) for the web UI.
-
-### Docker
+#### Docker
 
 ```bash
 docker run -p 9000:9000 \
@@ -54,7 +42,25 @@ docker run -p 9000:9000 \
 Images are published for `linux/amd64` and `linux/arm64` to `ghcr.io/shyim/local-s3`. Available tags:
 
 - `latest` - latest semver release
-- `v1.0.0`, `v1.0`, `v1` - semver tags from releases
+- `1.0.0`, `1.0`, `1` - semver tags from releases
+
+### Run from source
+
+Prerequisites:
+
+- Go 1.27.3+
+- Node.js 26+ (run `npm ci` to install frontend build dependencies)
+- [templ](https://templ.guide/) (from the repository directory, run `go install github.com/a-h/templ/cmd/templ@$(go list -m -f '{{.Version}}' github.com/a-h/templ)` to match the version in `go.mod`)
+
+```bash
+# Start with a single admin account
+S3_ACCOUNT_ADMIN=mykey:mysecret go run .
+
+# Or use make
+S3_ACCOUNT_ADMIN=mykey:mysecret make run
+```
+
+The server starts on `:9000` by default. Open [http://localhost:9000/_ui](http://localhost:9000/_ui) for the web UI.
 
 ## Configuration
 
@@ -67,6 +73,7 @@ All configuration is done through environment variables or CLI flags.
 | `S3_LISTEN_ADDR` | `-addr` | `:9000` | Listen address |
 | `S3_DATA_DIR` | `-data` | `./data` | Directory for stored objects |
 | `S3_BUCKETS` | - | - | Comma-separated buckets to create on startup |
+| - | `-version` | `false` | Print version information and exit |
 
 ### CORS
 

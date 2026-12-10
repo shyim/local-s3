@@ -11,6 +11,9 @@ FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS builder
 
 ARG TARGETOS
 ARG TARGETARCH
+ARG VERSION=dev
+ARG COMMIT=none
+ARG DATE=unknown
 
 WORKDIR /app
 COPY go.mod go.sum ./
@@ -19,7 +22,9 @@ RUN go install github.com/a-h/templ/cmd/templ@$(go list -m -f '{{.Version}}' git
 COPY . .
 COPY --from=tailwind /app/internal/static/output.css internal/static/output.css
 RUN templ generate
-RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w" -o /local-s3 .
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath \
+    -ldflags="-s -w -X main.version=${VERSION} -X main.commit=${COMMIT} -X main.date=${DATE}" \
+    -o /local-s3 .
 
 FROM alpine:3.24
 RUN apk add --no-cache ca-certificates \

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -26,6 +27,12 @@ const (
 	shutdownTimeout   = 10 * time.Second
 )
 
+var (
+	version = "dev"
+	commit  = "none"
+	date    = "unknown"
+)
+
 type serverConfig struct {
 	addr     string
 	dataDir  string
@@ -40,7 +47,13 @@ func main() {
 
 	addr := flag.String("addr", envOrDefault("S3_LISTEN_ADDR", ":9000"), "listen address (env: S3_LISTEN_ADDR)")
 	dataDir := flag.String("data", envOrDefault("S3_DATA_DIR", "./data"), "data directory for object storage (env: S3_DATA_DIR)")
+	showVersion := flag.Bool("version", false, "print version information and exit")
 	flag.Parse()
+
+	if *showVersion {
+		writeVersion(os.Stdout)
+		return
+	}
 
 	cfg := serverConfig{
 		addr:     *addr,
@@ -95,6 +108,7 @@ func run(ctx context.Context, cfg serverConfig, logger *slog.Logger) error {
 	}
 
 	logger.Info("starting S3-compatible server",
+		"version", version,
 		"addr", ln.Addr().String(),
 		"data_dir", cfg.dataDir,
 		"accounts", len(cfg.accounts),
@@ -129,6 +143,10 @@ func run(ctx context.Context, cfg serverConfig, logger *slog.Logger) error {
 		}
 		return <-serveErr
 	}
+}
+
+func writeVersion(w io.Writer) {
+	_, _ = fmt.Fprintf(w, "local-s3 %s (commit: %s, built: %s)\n", version, commit, date)
 }
 
 func envOrDefault(key, fallback string) string {

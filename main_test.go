@@ -19,6 +19,21 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestWriteVersion(t *testing.T) {
+	origVersion, origCommit, origDate := version, commit, date
+	t.Cleanup(func() {
+		version, commit, date = origVersion, origCommit, origDate
+	})
+
+	version = "1.2.3"
+	commit = "abc1234"
+	date = "2026-12-09T00:00:00Z"
+
+	var buf bytes.Buffer
+	writeVersion(&buf)
+	assert.Equal(t, "local-s3 1.2.3 (commit: abc1234, built: 2026-12-09T00:00:00Z)\n", buf.String())
+}
+
 func TestParseBucketListAndEnvOrDefault(t *testing.T) {
 	assert.Nil(t, parseBucketList(""))
 	assert.Equal(t, []string{"one", "two", "three"}, parseBucketList(" one , , two,three "))

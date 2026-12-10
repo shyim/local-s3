@@ -1,4 +1,4 @@
-.PHONY: build run generate tailwind test lint clean
+.PHONY: build run generate tailwind test lint clean release-snapshot
 
 build: generate
 	go build -o local-s3 .
@@ -20,4 +20,7 @@ lint: generate
 	golangci-lint run ./...
 
 clean:
-	rm -f local-s3
+	rm -rf local-s3 dist
+
+release-snapshot:
+	goreleaser release --snapshot --clean
